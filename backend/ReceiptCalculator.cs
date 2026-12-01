@@ -15,7 +15,7 @@ public static class ReceiptCalculator
             var count = item.Counts?.GetValueOrDefault(id) ?? 0;
             var amount = item.ByPortion ? item.Amount / item.Quantity * count
                 : item.Amount / owners.Length + (i < item.Amount % owners.Length ? 1 : 0);
-            var share = item.ByPortion ? $"{count} шт." : $"1/{owners.Length}";
+            var share = item.ByPortion ? $"{count} шт." : $"1/{owners.Length} части";
             yield return (id, new(item.Id, item.Name, share, amount));
         }
     }

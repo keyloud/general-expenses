@@ -6,7 +6,7 @@ import { AddItemForm } from './AddItemForm';
 import s from './App.module.css';
 
 export function ReceiptPage({ receiptId }: { receiptId: string }) {
-  const { receipt, busy, error, perform } = useReceipt(receiptId);
+  const { receipt, busy, error, live, perform } = useReceipt(receiptId);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [active, setActive] = useState<PersonId>('');
   const [adminMode, setAdminMode] = useState(false);
@@ -59,7 +59,8 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
     <header className={s.header}><a className={s.brand} href="#/"><span className={s.logo}>÷</span> поровну</a><span className={s.demo}>Мои счета</span></header>
     <a className={s.backLink} href="#/">← Все счета</a><div className={s.intro}><span className={s.eyebrow}>Хороший вечер. Понятный счёт.</span><h1>{receipt.title}<span>Разделим?</span></h1><p>Выберите свои блюда. Общее разделим поровну<br className={s.desktopBreak} /> между теми, кто присоединился.</p></div>
     <div className={s.serverStatus}>
-      <span role="status">{busy ? 'Сохраняем / загружаем…' : 'Чек загружен с сервера'}</span>
+      <span role="status">{busy ? 'Сохраняем / загружаем…' : live
+        ? 'Обновляется в реальном времени' : 'Проверяем изменения каждые несколько секунд'}</span>
       <button disabled={busy} onClick={() => void perform()}>Обновить чек</button>
       {error && <p role="alert">{error}</p>}
     </div>

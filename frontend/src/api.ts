@@ -51,6 +51,6 @@ export async function deleteReceipt(receipt: ReceiptSummary) {
     instanceId: receipt.instanceId, revision: receipt.revision
   });
 }
-export function requestReceipt(receiptId: string, path = '', method = 'GET', body?: object) {
-  return requestJson<Receipt>(`/receipts/${encodeURIComponent(receiptId)}${path}`, method, body);
+export function requestReceipt(receiptId: string, path = '', method = 'GET', body?: object, signal?: AbortSignal) {
+  return requestJson<Receipt>(`/receipts/${encodeURIComponent(receiptId)}${path}`, method, body, signal);
 }

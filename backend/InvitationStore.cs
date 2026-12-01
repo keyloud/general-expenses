@@ -10,7 +10,7 @@ public record InvitationInfo(string Title, string ParticipantName);
 public record InvitationCode(string Token);
 public record JoinedReceipt(string ReceiptId, string Title);
 
-public sealed class InvitationStore(ExpensesDbContext db, ICurrentUser current)
+public sealed class InvitationStore(ExpensesDbContext db, ICurrentUser current, ReceiptUpdates? updates = null)
 {
     private static ReceiptException Unavailable() => new(404, "Приглашение недействительно. Попросите новую ссылку у владельца.");
     private static string Digest(string token) =>
@@ -88,7 +88,8 @@ public sealed class InvitationStore(ExpensesDbContext db, ICurrentUser current)
         var person = await query.SingleOrDefaultAsync(ct) ?? throw Unavailable();
         Validate(person, userId);
         var receipt = await db.Receipts.Include(r => r.Participants).SingleAsync(r => r.Id == id, ct);
-        if (person.UserId != userId)
+        var changed = person.UserId != userId;
+        if (changed)
         {
 
             if (receipt.OwnerUserId == userId || receipt.Participants.Any(p => p.UserId == userId))
@@ -99,6 +100,7 @@ public sealed class InvitationStore(ExpensesDbContext db, ICurrentUser current)
             await db.SaveChangesAsync(ct);
         }
         await tx.CommitAsync(ct);
+        if (changed && updates is not null) await updates.PublishAsync(id);
         return new(id, receipt.Title);
     }
 }

@@ -7,13 +7,16 @@ namespace GeneralExpenses.Api;
 
 // Scoped-сервис: один DbContext на HTTP-запрос. DbContext не потокобезопасен,
 // поэтому его нельзя регистрировать Singleton, как прежнее хранилище в памяти.
-public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
+public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, ReceiptUpdates? updates = null)
 {
     private IQueryable<ReceiptEntity> Graph => db.Receipts
         .Include(x => x.Participants).Include(x => x.Items).ThenInclude(x => x.Assignments).AsSplitQuery(); // AsSplitQuery разделяет один большой SQL на несколько SELECT, чтобы не размножать строки при JOIN нескольких коллекций.
 
     private IQueryable<ReceiptEntity> Visible => db.Receipts.Where(r =>
         r.OwnerUserId == current.Id || r.Participants.Any(p => p.UserId == current.Id));
+
+    public Task<bool> CanReadAsync(string receiptId, CancellationToken ct) =>
+        Visible.AnyAsync(r => r.Id == receiptId, ct);
 
     private ReceiptDto View(ReceiptEntity entity) => ReceiptMapping.ToDto(entity) with
     {
@@ -63,6 +66,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
             }
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        if (updates is not null) await updates.PublishAsync(receiptId);
         // После изменения сохраняем в ответе и права текущего пользователя.
         return View(entity);
     }
@@ -101,7 +105,8 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
             : new ReceiptException(403, "Для подтверждения займите своё место в счёте.");
         var before = View(entity);
         if (!finished && before.IsCompleted) throw new ReceiptException(409, "Счёт завершён. Итоги зафиксированы.");
-        if (targets.Any(p => p.Finished != finished))
+        var changed = targets.Any(p => p.Finished != finished);
+        if (changed)
         {
             if (finished && before.Items.Length == 0) throw new ReceiptException(400, "В чеке пока нет позиций.");
             if (before.InstanceId != version.InstanceId || before.Revision != version.Revision)
@@ -120,6 +125,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
             await db.SaveChangesAsync(ct);
         }
         await tx.CommitAsync(ct);
+        if (changed && updates is not null) await updates.PublishAsync(receiptId);
         return View(entity);
     }
 
@@ -151,7 +157,8 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
             ?? throw new ReceiptException(404, "Счёт не найден.");
         var person = entity.Participants.SingleOrDefault(p => p.Id == personId)
             ?? throw new ReceiptException(404, "Участник не найден.");
-        if (person.UserId != current.Id)
+        var changed = person.UserId != current.Id;
+        if (changed)
         {
             if (person.Finished || person.UserId.HasValue || entity.Participants.Any(p => p.UserId == current.Id))
                 throw new ReceiptException(409, "Место уже закреплено. Обновите чек.");
@@ -162,6 +169,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
             await db.SaveChangesAsync(ct);
         }
         await tx.CommitAsync(ct);
+        if (changed && updates is not null) await updates.PublishAsync(receiptId);
         return View(entity);
     }
 
@@ -192,6 +200,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current)
         db.DeletedReceipts.Add(new() { Id = id });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        if (updates is not null) await updates.PublishAsync(id);
     }
 
     public async Task<ReceiptDto> CreateAsync(CreateReceiptRequest request, CancellationToken ct = default)

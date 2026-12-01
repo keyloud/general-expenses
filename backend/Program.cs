@@ -12,6 +12,8 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Services.AddControllers();
+builder.Services.AddSignalR();
+builder.Services.AddSingleton<ReceiptUpdates>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ICurrentUser, CurrentUser>();
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
@@ -82,8 +84,23 @@ if (app.Configuration["webroot"] is not null)
 }
 // Браузер не может отправить этот заголовок с чужого сайта без разрешения CORS.
 // CORS не включён: интерфейс и API обслуживаются с одного origin (в dev — proxy Vite).
+const string receiptHubPath = "/hubs/receipts";
+var miniAppOrigin = Uri.TryCreate(app.Configuration["Telegram:MiniAppUrl"], UriKind.Absolute, out var miniAppUrl)
+    ? miniAppUrl.GetLeftPart(UriPartial.Authority) : null;
 app.Use(async (context, next) =>
 {
+    // CORS не проверяет WebSocket. Разрешаем браузеру подключиться только с адреса приложения.
+    // У Telegram-предпросмотра внешний HTTPS заканчивается на туннеле.
+    if (context.Request.Path.StartsWithSegments(receiptHubPath) &&
+        context.Request.Headers.TryGetValue("Origin", out var origins))
+    {
+        var origin = origins.ToString();
+        if (origin != $"{context.Request.Scheme}://{context.Request.Host}" && origin != miniAppOrigin)
+        {
+            context.Response.StatusCode = 403;
+            return;
+        }
+    }
     if (context.Request.Path.StartsWithSegments("/api"))
     {
         context.Response.Headers.CacheControl = "no-store";
@@ -100,4 +117,5 @@ app.Use(async (context, next) =>
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
+app.MapHub<ReceiptHub>(receiptHubPath, options => options.CloseOnAuthenticationExpiration = true);
 app.Run();
