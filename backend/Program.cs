@@ -5,7 +5,9 @@ using Microsoft.AspNetCore.DataProtection;
 using GeneralExpenses.Api;
 using GeneralExpenses.Api.Data;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 // Локальная разработка пишет логи в терминал, без доступа к журналу событий Windows.
@@ -43,6 +45,15 @@ var connection = builder.Configuration.GetConnectionString("Expenses")
 builder.Services.AddDbContext<ExpensesDbContext>(options => options.UseNpgsql(connection));
 builder.Services.AddScoped<ReceiptStore>();
 builder.Services.AddScoped<InvitationStore>();
+builder.Services.AddHttpClient<IReceiptRecognizer, PaddleReceiptRecognizer>(c => c.Timeout = TimeSpan.FromSeconds(90))
+    .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("receipt-photos", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anonymous",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 12, Window = TimeSpan.FromMinutes(1) }));
+});
 builder.Services.AddScoped<TelegramInvitationShare>();
 // Токен находится в URL Bot API, поэтому журналирование HttpClient отключено.
 builder.Services.AddHttpClient("TelegramBot", c => c.Timeout = TimeSpan.FromSeconds(40))
@@ -116,6 +127,7 @@ app.Use(async (context, next) =>
 });
 app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 app.MapControllers();
 app.MapHub<ReceiptHub>(receiptHubPath, options => options.CloseOnAuthenticationExpiration = true);
 app.Run();
