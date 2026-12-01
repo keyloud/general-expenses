@@ -8,10 +8,15 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
     public DbSet<ReceiptMessage> Messages => Set<ReceiptMessage>();
     public DbSet<ReceiptEntity> Receipts => Set<ReceiptEntity>();
     public DbSet<DeletedReceiptEntity> DeletedReceipts => Set<DeletedReceiptEntity>();
+    public DbSet<ReceiptImportEntity> ReceiptImports => Set<ReceiptImportEntity>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
         model.Entity<DeletedReceiptEntity>().ToTable("deleted_receipts").HasKey(r => r.Id);
+        var import = model.Entity<ReceiptImportEntity>();
+        import.ToTable("receipt_imports").HasKey(r => new { r.ReceiptId, r.ImportId });
+        import.Property(r => r.PayloadHash).HasMaxLength(64);
+        import.HasOne<ReceiptEntity>().WithMany().HasForeignKey(r => r.ReceiptId);
         var message = model.Entity<ReceiptMessage>();
         message.ToTable("receipt_messages");
         message.HasOne<ReceiptEntity>().WithMany().HasForeignKey(m => m.ReceiptId);
@@ -50,9 +55,12 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         person.Property(x => x.Initial).HasMaxLength(10);
 
         var item = model.Entity<ItemEntity>();
-        item.ToTable("items", table => table.HasCheckConstraint("ck_item_amount", "\"Amount\" BETWEEN 1 AND 100000000")); // Настраиваем таблицу items с ограничением на столбец Amount, чтобы его значение было между 1 и 100000000
+        item.ToTable("items", table => table.HasCheckConstraint("ck_item_amount",
+            "\"Amount\" BETWEEN 0 AND 100000000 AND (\"Amount\" > 0 OR \"IsImported\")"));
         item.HasKey(x => new { x.ReceiptId, x.Id });
         item.Property(x => x.Name).HasMaxLength(100);
+        item.Property(x => x.PurchaseQuantity).HasPrecision(15, 6);
+        item.Property(x => x.PurchaseUnit).HasMaxLength(16);
         item.HasMany(x => x.Assignments).WithOne().HasForeignKey(x => new { x.ReceiptId, x.ItemId });
 
         var assignment = model.Entity<AssignmentEntity>();

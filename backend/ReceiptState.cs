@@ -54,22 +54,55 @@ public sealed class ReceiptState
         return index >= 0 ? index : throw new ReceiptException(404, "Позиция больше не существует.");
     }
 
-    private static void Validate(ItemRequest request)
+    private static void Validate(ItemRequest request, bool allowZero = false)
     {
         // Проверка на сервере обязательна: клиентскую форму можно обойти прямым HTTP-запросом.
-        if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 100 || request.Amount is null or < 1 or > 100_000_000)
-            throw new ReceiptException(400, "Введите название до 100 символов и цену от 0,01 до 1 000 000 ₽.");
+        if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 100 || request.Amount is null or < 0 or > 100_000_000 ||
+            (request.Amount == 0 && !allowZero))
+            throw new ReceiptException(400, allowZero ? "Введите название до 100 символов и сумму до 1 000 000 ₽."
+                : "Введите название до 100 символов и цену от 0,01 до 1 000 000 ₽.");
     }
 
     public ReceiptDto Add(ItemRequest request) => Change(request, () =>
     {
-        Validate(request);
-        items.Add(UpdatedItem(new(Guid.NewGuid().ToString(), "", "", 0), request));
+        items.Add(NewItem(request));
     });
+    private ReceiptItem NewItem(ItemRequest request, bool imported = false)
+    {
+        Validate(request, imported);
+        return UpdatedItem(new(Guid.NewGuid().ToString(), "", "", 0, IsImported: imported), request);
+    }
+
+    public ReceiptDto Import(ImportItemsRequest request) => Change(request, () =>
+    {
+        if (request.Items is not { Length: >= 1 and <= 250 } || request.Items.Any(item => item is null))
+            throw new ReceiptException(400, "Добавьте от 1 до 250 позиций.");
+        // Сначала проверяем весь черновик. Он становится частью чека только целиком.
+        items.AddRange(request.Items.Select(item => ImportItem(item!)).ToArray());
+    });
+
+    private ReceiptItem ImportItem(ImportedItem item)
+    {
+        var purchase = item.PurchaseQuantity;
+        var unit = item.PurchaseUnit?.Trim();
+        if (purchase is <= 0 or > 999_999_999 || (purchase.HasValue && decimal.Round(purchase.Value, 6) != purchase) ||
+            unit?.Length > 16 || item.PurchaseUnitAmount is < 0 or > 10_000_000_000L)
+            throw new ReceiptException(400, "Проверьте количество, единицу измерения и цену покупки.");
+        // Количество покупки, например 0,420 кг, хранится отдельно от числа порций.
+        // Дробное количество можно выбрать целиком как одну порцию.
+        if (item.ByPortion && purchase is decimal value &&
+            item.Quantity != (value == decimal.Truncate(value) ? value : 1m))
+            throw new ReceiptException(400, "Для дробного количества укажите одну порцию, для целого — количество из чека.");
+        return NewItem(new ItemRequest
+        {
+            Name = item.Name, Amount = item.Amount, Quantity = item.Quantity, ByPortion = item.ByPortion
+        }, imported: true) with { PurchaseQuantity = purchase, PurchaseUnit = string.IsNullOrEmpty(unit) ? null : unit,
+            PurchaseUnitAmount = item.PurchaseUnitAmount };
+    }
     public ReceiptDto Edit(string id, ItemRequest request) => Change(request, () =>
     {
-        Validate(request);
         var index = Index(id);
+        Validate(request, items[index].IsImported);
         items[index] = UpdatedItem(items[index], request);
     });
 
@@ -94,7 +127,10 @@ public sealed class ReceiptState
         if (quantity < (counts?.Values.Sum() ?? 0))
             throw new ReceiptException(409, "Часть этих порций уже выбрана.");
         return item with { Name = request.Name!.Trim(), Amount = amount, Quantity = quantity, ByPortion = byPortion, Counts = counts,
-            Detail = quantity == item.Quantity && item.Detail.Length > 0 ? item.Detail : $"{quantity} шт." };
+            Detail = quantity == item.Quantity && item.Detail.Length > 0 ? item.Detail : $"{quantity} шт.",
+            PurchaseQuantity = quantity == item.Quantity ? item.PurchaseQuantity : item.IsImported ? quantity : null,
+            PurchaseUnit = quantity == item.Quantity ? item.PurchaseUnit : null,
+            PurchaseUnitAmount = quantity == item.Quantity && amount == item.Amount ? item.PurchaseUnitAmount : null };
     }
     public ReceiptDto Delete(string id, ChangeRequest request) => Change(request, () =>
     {

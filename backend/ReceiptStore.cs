@@ -1,5 +1,7 @@
 using GeneralExpenses.Api.Auth;
 using System.Data;
+using System.Security.Cryptography;
+using System.Text.Json;
 using GeneralExpenses.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -35,7 +37,8 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return result;
     }
 
-    private async Task<ReceiptDto> ChangeAsync(Func<ReceiptState, ReceiptDto> change, CancellationToken ct, string receiptId, string? selectingFor = null, bool adminMode = false)
+    private async Task<ReceiptDto> ChangeAsync(Func<ReceiptState, ReceiptDto> change, CancellationToken ct, string receiptId,
+        string? selectingFor = null, bool adminMode = false, ReceiptImportEntity? import = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         // FOR UPDATE блокирует строку чека в PostgreSQL до конца транзакции.
@@ -47,6 +50,13 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         if (selectingFor is not null && !(adminMode && current.CanSelectForOthers) &&
             !entity.Participants.Any(p => p.UserId == current.Id && p.Id == selectingFor))
             throw new ReceiptException(403, "Участник может выбирать только свои блюда.");
+        if (import is not null && await db.ReceiptImports.FindAsync([receiptId, import.ImportId], ct) is { } previousImport)
+        {
+            if (previousImport.PayloadHash != import.PayloadHash)
+                throw new ReceiptException(409, "Этот черновик уже добавлен. Обновите чек, чтобы увидеть позиции.");
+            await transaction.CommitAsync(ct);
+            return View(entity);
+        }
         var before = ReceiptMapping.ToDto(entity);
         if (before.IsCompleted) throw new ReceiptException(409, "Счёт завершён. Итоги зафиксированы.");
         var actingForParticipant = selectingFor != null && adminMode && current.CanSelectForOthers;
@@ -57,6 +67,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var state = new ReceiptState(before);
         var result = change(state); // Здесь проверяются revision и бизнес-правила.
         ReceiptMapping.Apply(entity, result);
+        if (import is not null) db.ReceiptImports.Add(import);
         // Переподтверждают только те, у кого поменялись позиции, доли или суммы.
         foreach (var person in entity.Participants.Where(p => p.Finished))
             if (!ReceiptCalculator.Lines(before, person.Id).SequenceEqual(ReceiptCalculator.Lines(result, person.Id)))
@@ -72,6 +83,34 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     }
 
     public Task<ReceiptDto> AddAsync(ItemRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Add(request), ct, receiptId);
+    public Task<ReceiptDto> ImportAsync(string receiptId, ImportItemsRequest request, CancellationToken ct)
+    {
+        if (request.ImportId is not Guid id || id == Guid.Empty)
+            throw new ReceiptException(400, "Передайте идентификатор импорта.");
+        // Для старых запросов оставляем прежнее представление. Уже сохранённый
+        // идентификатор импорта должен пройти идемпотентную проверку после обновления.
+        var payload = request.Items?.All(item => item is null or
+            { PurchaseQuantity: null, PurchaseUnit: null, PurchaseUnitAmount: null }) == true
+            ? JsonSerializer.SerializeToUtf8Bytes(request.Items.Select(item => item is null ? null : new
+                { item.Name, item.Amount, item.Quantity, item.ByPortion }))
+            : JsonSerializer.SerializeToUtf8Bytes(request.Items);
+        var hash = Convert.ToHexString(SHA256.HashData(payload));
+        return ChangeAsync(state => state.Import(request), ct, receiptId,
+            import: new ReceiptImportEntity { ReceiptId = receiptId, ImportId = id, PayloadHash = hash });
+    }
+
+    public async Task EnsureCanImportAsync(string receiptId, CancellationToken ct)
+    {
+        var receipt = await Visible.Where(r => r.Id == receiptId).Select(r => new
+        {
+            r.OwnerUserId,
+            Locked = r.Participants.Any(p => p.UserId == current.Id && p.Finished) || r.Participants.All(p => p.Finished)
+        }).SingleOrDefaultAsync(ct) ?? throw new ReceiptException(404, "Счёт не найден.");
+        if (receipt.OwnerUserId != current.Id)
+            throw new ReceiptException(403, "Это действие доступно владельцу счёта.");
+        if (receipt.Locked)
+            throw new ReceiptException(409, "Счёт закрыт для редактирования.");
+    }
     public Task<ReceiptDto> EditAsync(string id, ItemRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Edit(id, request), ct, receiptId);
     public Task<ReceiptDto> DeleteAsync(string id, ChangeRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Delete(id, request), ct, receiptId);
     public Task<ReceiptDto> SelectAsync(string id, string personId, SelectionRequest request, CancellationToken ct = default, string receiptId = "demo") =>

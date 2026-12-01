@@ -13,7 +13,8 @@ public static class ReceiptMapping
     }
 
     private static ReceiptItem ToItem(ItemEntity item) => new(item.Id, item.Name, item.Detail, item.Amount, item.Quantity,
-        item.ByPortion, item.ByPortion ? item.Assignments.ToDictionary(a => a.ParticipantId, a => a.Count) : null);
+        item.ByPortion, item.ByPortion ? item.Assignments.ToDictionary(a => a.ParticipantId, a => a.Count) : null,
+        item.PurchaseQuantity, item.PurchaseUnit, item.PurchaseUnitAmount, item.IsImported);
     private static string[] Owners(ItemEntity item, Participant[] participants) => participants
         .Where(p => item.Assignments.Any(a => a.ParticipantId == p.Id)).Select(p => p.Id).ToArray();
 
@@ -43,6 +44,10 @@ public static class ReceiptMapping
             item.Detail = entry.item.Detail;
             item.Amount = entry.item.Amount;
             item.Quantity = entry.item.Quantity;
+            item.PurchaseQuantity = entry.item.PurchaseQuantity;
+            item.PurchaseUnit = entry.item.PurchaseUnit;
+            item.PurchaseUnitAmount = entry.item.PurchaseUnitAmount;
+            item.IsImported = entry.item.IsImported;
             item.ByPortion = entry.item.ByPortion;
             item.Position = entry.index;
             item.Assignments.RemoveAll(x => !entry.owners.Contains(x.ParticipantId));

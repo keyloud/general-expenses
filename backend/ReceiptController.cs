@@ -20,6 +20,8 @@ public sealed class ReceiptController(ReceiptStore store) : ControllerBase
     [HttpPut("me/{personId}")] public Task<ActionResult<ReceiptDto>> IdentifyOwner(string receiptId, string personId) =>
         Execute(() => store.IdentifyOwnerAsync(receiptId, personId, HttpContext.RequestAborted));
     [HttpPost("items")] public Task<ActionResult<ReceiptDto>> Add(string receiptId, ItemRequest request) => Execute(() => store.AddAsync(request, HttpContext.RequestAborted, receiptId));
+    [HttpPost("items/import")] public Task<ActionResult<ReceiptDto>> Import(string receiptId, ImportItemsRequest request, CancellationToken ct) =>
+        Execute(() => store.ImportAsync(receiptId, request, ct));
     [HttpPut("items/{id}")] public Task<ActionResult<ReceiptDto>> Edit(string receiptId, string id, ItemRequest request) => Execute(() => store.EditAsync(id, request, HttpContext.RequestAborted, receiptId));
     [HttpDelete("items/{id}")] public Task<ActionResult<ReceiptDto>> Delete(string receiptId, string id, [FromBody] ChangeRequest request) => Execute(() => store.DeleteAsync(id, request, HttpContext.RequestAborted, receiptId));
     [HttpPut("items/{id}/participants/{personId}")] public Task<ActionResult<ReceiptDto>> Select(string receiptId, string id, string personId, SelectionRequest request) => Execute(() => store.SelectAsync(id, personId, request, HttpContext.RequestAborted, receiptId));

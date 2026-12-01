@@ -73,6 +73,9 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<bool>("IsImported")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -80,6 +83,17 @@ namespace GeneralExpenses.Api.Data.Migrations
 
                     b.Property<int>("Position")
                         .HasColumnType("integer");
+
+                    b.Property<decimal?>("PurchaseQuantity")
+                        .HasPrecision(15, 6)
+                        .HasColumnType("numeric(15,6)");
+
+                    b.Property<string>("PurchaseUnit")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<long?>("PurchaseUnitAmount")
+                        .HasColumnType("bigint");
 
                     b.Property<int>("Quantity")
                         .ValueGeneratedOnAdd()
@@ -90,7 +104,7 @@ namespace GeneralExpenses.Api.Data.Migrations
 
                     b.ToTable("items", null, t =>
                         {
-                            t.HasCheckConstraint("ck_item_amount", "\"Amount\" BETWEEN 1 AND 100000000");
+                            t.HasCheckConstraint("ck_item_amount", "\"Amount\" BETWEEN 0 AND 100000000 AND (\"Amount\" > 0 OR \"IsImported\")");
                         });
                 });
 
@@ -181,6 +195,24 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.HasIndex("OwnerUserId");
 
                     b.ToTable("receipts", (string)null);
+                });
+
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptImportEntity", b =>
+                {
+                    b.Property<string>("ReceiptId")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("ImportId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("PayloadHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("ReceiptId", "ImportId");
+
+                    b.ToTable("receipt_imports", (string)null);
                 });
 
             modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptMessage", b =>
@@ -287,6 +319,15 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .WithMany()
                         .HasForeignKey("OwnerUserId")
                         .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptImportEntity", b =>
+                {
+                    b.HasOne("GeneralExpenses.Api.Data.ReceiptEntity", null)
+                        .WithMany()
+                        .HasForeignKey("ReceiptId")
+                        .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });
 

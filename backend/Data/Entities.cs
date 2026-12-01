@@ -25,6 +25,14 @@ public sealed class DeletedReceiptEntity
     public required string Id { get; init; }
 }
 
+// Храним идентификатор операции, чтобы повтор после потери ответа не удвоил позиции.
+public sealed class ReceiptImportEntity
+{
+    public required string ReceiptId { get; init; }
+    public Guid ImportId { get; init; }
+    public required string PayloadHash { get; init; }
+}
+
 public sealed class ParticipantEntity
 {
     public bool Finished { get; set; }
@@ -43,6 +51,10 @@ public sealed class ParticipantEntity
 public sealed class ItemEntity
 {
     public int Quantity { get; set; } = 1;
+    public decimal? PurchaseQuantity { get; set; }
+    public string? PurchaseUnit { get; set; }
+    public long? PurchaseUnitAmount { get; set; }
+    public bool IsImported { get; set; }
     public bool ByPortion { get; set; }
     public string ReceiptId { get; set; } = "demo";
     public string Id { get; set; } = "";

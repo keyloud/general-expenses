@@ -6,7 +6,8 @@ namespace GeneralExpenses.Api;
 public record Participant(string Id, string Name, string Initial, bool Joined = false, bool Finished = false);
 // Amount — общая цена строки. В режиме порций Counts хранит количество у каждого участника.
 public record ReceiptItem(string Id, string Name, string Detail, long Amount, int Quantity = 1,
-    bool ByPortion = false, Dictionary<string, int>? Counts = null);
+    bool ByPortion = false, Dictionary<string, int>? Counts = null,
+    decimal? PurchaseQuantity = null, string? PurchaseUnit = null, long? PurchaseUnitAmount = null, bool IsImported = false);
 public record ReceiptTotals(Dictionary<string, long> Totals, long Unassigned, long Total); // 	Суммы участников, нераспределённый остаток и общий итог
 ///
 public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
@@ -33,8 +34,16 @@ public sealed class ItemRequest : ChangeRequest
     [Range(1, 999)] public int? Quantity { get; init; }
     public bool? ByPortion { get; init; }
     [Required, StringLength(100)] public string? Name { get; init; }
-    [Required, Range(1, 100_000_000)] public long? Amount { get; init; }
+    [Required, Range(0, 100_000_000)] public long? Amount { get; init; }
 }
+
+public sealed class ImportItemsRequest : ChangeRequest
+{
+    [Required] public Guid? ImportId { get; init; }
+    [Required, MinLength(1), MaxLength(250)] public ImportedItem?[]? Items { get; init; }
+}
+public sealed record ImportedItem(string? Name, long? Amount, int? Quantity, bool ByPortion,
+    decimal? PurchaseQuantity = null, string? PurchaseUnit = null, long? PurchaseUnitAmount = null);
 /// <summary>
 /// 	Запрос на выбор блюда участником
 /// </summary>
