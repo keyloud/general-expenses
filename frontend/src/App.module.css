@@ -49,3 +49,9 @@
 .removeDialog > div { display: flex; justify-content: flex-end; gap: 18px; flex-wrap: wrap; }
 .removeDialog .cancelEdit { margin: 0; }
 .confirmRemoval { padding: 12px 16px; border: 0; border-radius: 7px; background: #913e2e; color: white; }
+
+.photoImportEntry {
+  min-height: 44px; padding: 7px 12px; border: 1px solid #bacbb6; border-radius: 7px;
+  color: #245c48; background: #f3f5ed; text-align: left; font-size: 14px;
+}
+.photoImportStatus { margin: 8px 0 0; color: #245c48; font-size: 13px; }

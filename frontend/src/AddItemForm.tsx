@@ -24,10 +24,10 @@ export function AddItemForm({ onAdd, initialItem, onCancel }: Props) {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedName = name.trim();
-    const amount = parsePrice(price);
+    const amount = parsePrice(price, initialItem?.isImported ? 0 : 1);
     const nextErrors = {
       name: !trimmedName ? 'Введите название блюда.' : undefined,
-      price: amount === null ? 'Введите цену от 0,01 до 1 000 000 ₽, не более двух знаков после запятой.' : undefined,
+      price: amount === null ? 'Введите допустимую цену до 1 000 000 ₽, не более двух знаков после запятой.' : undefined,
     };
     setErrors(nextErrors);
     setMessage('');

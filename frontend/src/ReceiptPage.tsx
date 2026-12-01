@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { money, type PersonId } from './receipt';
+import { money, quantityLabel, type PersonId } from './receipt';
 import { useReceipt } from './useReceipt';
 import { IssueInvite } from './Invitations';
 import { AddItemForm } from './AddItemForm';
+import { ReceiptPhotoImport } from './ReceiptPhotoImport';
 import s from './App.module.css';
 
 export function ReceiptPage({ receiptId }: { receiptId: string }) {
@@ -12,6 +13,8 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
   const [adminMode, setAdminMode] = useState(false);
   const [invitePerson, setInvitePerson] = useState('');
   const [self, setSelf] = useState('');
+  const [photoImport, setPhotoImport] = useState(false);
+  const [imported, setImported] = useState(0);
 
   // Пока снимка нет, не показываем выдуманные нулевые суммы вместо данных сервера.
   if (!receipt) return <main className={s.page}><a href="#/">← Мои счета</a><h1>Поровну</h1>
@@ -80,15 +83,19 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
         <select aria-label="Кого пригласить" value={invitePerson} onChange={e => setInvitePerson(e.target.value)}>
           <option value="">Выберите участника</option>{participants.filter(p => !p.joined && !p.finished).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>{recipient && <IssueInvite key={recipient.id} person={recipient} receiptId={receiptId} />}</details>}
+      {owner && !editingLocked && <button type="button" className={s.photoImportEntry}
+        onClick={() => { setImported(0); setPhotoImport(true); }}>Добавить из фото</button>}
+      {imported > 0 && <p className={s.photoImportStatus} role="status">Добавлено позиций из фото: {imported}.</p>}
       <div className={s.list}>{items.map((item, index) => {
         const owners = assignments[item.id] ?? [];
         const selected = current && owners.includes(current.id);
         const taken = Object.values(item.counts ?? {}).reduce((sum, n) => sum + n, 0);
         const mine = current ? item.counts?.[current.id] ?? 0 : 0;
-        return <article key={item.id} className={s.item}><div className={s.itemTop}><span className={s.number}>{String(index + 1).padStart(2, '0')}</span><div className={s.itemName}><h3>{item.name}</h3><p>{item.quantity} × {money(item.amount / item.quantity)} · {item.byPortion ? `свободно: ${item.quantity - taken}` : 'поровну'}</p></div><strong>{money(item.amount)}</strong></div>
-          <div className={s.itemBottom}><div className={s.ownerList}>{owners.length ? participants.filter(p => owners.includes(p.id)).map(p => <span key={p.id} className={s.owner}>{p.name}{item.byPortion && ` · ${item.counts?.[p.id]} шт.`}</span>) : <span className={s.muted}>Пока никто не выбрал</span>}{!item.byPortion && owners.length > 1 && <span className={s.muted}>поровну</span>}</div>{current && item.byPortion && <div className={s.portionButtons}>
+        const portionUnit = Number.isInteger(item.purchaseQuantity ?? item.quantity) ? 'шт.' : 'порц.';
+        return <article key={item.id} className={s.item}><div className={s.itemTop}><span className={s.number}>{String(index + 1).padStart(2, '0')}</span><div className={s.itemName}><h3>{item.name}</h3><p>{quantityLabel(item)} · {item.byPortion ? `свободно: ${item.quantity - taken}` : 'поровну'}</p></div><strong>{money(item.amount)}</strong></div>
+          <div className={s.itemBottom}><div className={s.ownerList}>{owners.length ? participants.filter(p => owners.includes(p.id)).map(p => <span key={p.id} className={s.owner}>{p.name}{item.byPortion && ` · ${item.counts?.[p.id]} ${portionUnit}`}</span>) : <span className={s.muted}>Пока никто не выбрал</span>}{!item.byPortion && owners.length > 1 && <span className={s.muted}>поровну</span>}</div>{current && item.byPortion && <div className={s.portionButtons}>
             <button disabled={selectionLocked || mine === 0} aria-label={`Вернуть порцию: ${item.name}`} onClick={() => toggle(item.id, current.id, mine - 1)}>−</button>
-            <span aria-live="polite">{mine} шт.</span>
+            <span aria-live="polite">{mine} {portionUnit}</span>
             <button disabled={selectionLocked || taken >= item.quantity} aria-label={`Взять порцию: ${item.name}`} onClick={() => toggle(item.id, current.id, mine + 1)}>+</button>
           </div>}{current && !item.byPortion && <button disabled={selectionLocked} className={selected ? s.selected : s.choose} aria-pressed={selected} aria-label={`${selected ? 'Убрать' : 'Выбрать'}: ${item.name}, ${item.detail}, ${current.name}`} onClick={() => toggle(item.id, current.id)}>{selected ? (admin ? 'Убрать выбор' : '✓ Моё') : (admin ? 'Выбрать' : '+ Это моё')}</button>}</div>
           {owner && !editingLocked && <div className={s.itemActions}>
@@ -121,6 +128,9 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
           : 'Когда все подтвердят выбор и распределят всю сумму, бот отправит личные итоги.'}</p>
       </section>{owner && admin && !editingLocked && <button className={s.reset} onClick={() => void mutate('/reset', 'POST')}>Сбросить общий выбор</button>}</aside></fieldset>
     <footer className={s.footer}>У каждого счёта — свои позиции и участники</footer>
+    {photoImport && <ReceiptPhotoImport receiptId={receiptId} title={receipt.title} locked={!owner || editingLocked} busy={busy} error={error}
+      onSave={(importId, items) => mutate('/items/import', 'POST', { importId, items })}
+      onReload={perform} onClose={count => { setPhotoImport(false); if (count) setImported(count); }} />}
   </main>;
 }
 
