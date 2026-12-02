@@ -1,4 +1,0 @@
-paddlepaddle==3.3.1
-paddleocr==3.6.0
-paddlex==3.6.1
-pillow-heif==1.9.0

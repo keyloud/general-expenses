@@ -78,12 +78,12 @@ describe('receipt photo import', () => {
     expect(toImportItem(conflict)).toMatchObject({ amount: 64001, byPortion: false });
   });
 
-  it('keeps all retail entries including free products and flags overlap for review', () => {
+  it('keeps repeated entries when the total includes both groups', () => {
     const apple = { name: 'Яблоки', quantity: .42, unit: 'кг', unitAmount: 30000, amount: 12600, warning: null };
     const card = { name: 'Бесплатная карта', quantity: 1, unitAmount: 0, amount: 0, warning: null };
     const first = photo('first', [apple, card]);
     const last = photo('last', [apple, card], 25200);
-    const { rows } = assembleImport([{ ...first, result: { ...first.result, hasRetailTable: true } }, last]);
+    const { rows } = assembleImport([first, last]);
     expect(rows.map(row => row.name)).toEqual(['Яблоки', 'Бесплатная карта', 'Яблоки', 'Бесплатная карта']);
     expect(rows[2].warning).toMatch(/повторяется/);
     expect(rows[3].warning).toMatch(/повторяется/);

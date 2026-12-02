@@ -24,23 +24,19 @@ if ($Stop) {
         if ($null -eq $process) { continue }
         Stop-Process -Id $process.ProcessId -PassThru | Wait-Process -Timeout 10
     }
-    & "$PSScriptRoot/Start-ReceiptOcr.ps1" -Stop
     # pg_ctl корректно завершает запись и останавливает кластер проекта.
     & "$PSScriptRoot/Start-Database.ps1" -Stop
     Write-Host 'Предпросмотр Telegram остановлен.'
     return
 }
 
-$names = @('ConnectionStrings__Expenses','Telegram__BotToken','Auth__AllowHttp','Auth__LocalKey','Auth__KeysPath','DOTNET_CLI_HOME','NUGET_PACKAGES','ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT')
+$names = @('ConnectionStrings__Expenses','Telegram__BotToken','Auth__AllowHttp','Auth__LocalKey','Auth__KeysPath','DOTNET_CLI_HOME','NUGET_PACKAGES','ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT','Timeweb__ApiKey')
 $previous = @{}
 foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
 try {
     & "$PSScriptRoot/Start-Database.ps1"
-    if (Test-Path "$projectRoot/.local/ocr-venv/Scripts/python.exe") {
-        try { & "$PSScriptRoot/Start-ReceiptOcr.ps1" }
-        catch { Write-Warning $_.Exception.Message }
-    }
+    & "$PSScriptRoot/Use-LocalTimewebKey.ps1"
     $settings = Get-Content "$projectRoot/.local/database.json" -Raw | ConvertFrom-Json
     $bot = Get-Content "$projectRoot/.local/telegram.json" -Raw | ConvertFrom-Json
     if (![string]::IsNullOrWhiteSpace($bot.BotToken)) {

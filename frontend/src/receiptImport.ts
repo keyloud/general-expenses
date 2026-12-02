@@ -5,7 +5,7 @@ type RecognizedItem = { name: string; quantity: number | null; unit?: string | n
 type Adjustment = { label: string; amount: number | null; forItem: boolean; includedInItems?: boolean };
 export type RecognizedPhoto = { items: RecognizedItem[]; total: number | null; hasReceiptEvidence: boolean;
   adjustments?: Adjustment[]; printedTotal?: number | null; qrTotal?: number | null; warnings?: string[];
-  subtotal?: number | null; hasRetailTable?: boolean };
+  subtotal?: number | null };
 export type ImportItem = { name: string; quantity: number; amount: number; byPortion: boolean;
   purchaseQuantity: number | null; purchaseUnit: string | null; purchaseUnitAmount: number | null };
 export type DraftItem = {
@@ -25,8 +25,13 @@ const sameItem = (left: RecognizedItem, right: RecognizedItem) => {
 };
 
 export function assembleImport(photos: { id: string; result: RecognizedPhoto }[]) {
-  const rows: DraftItem[] = [];
-  const hasRetailTable = photos.some(({ result }) => result.hasRetailTable);
+  const printed = photos.map(({ result }) => result.printedTotal === undefined ? result.total : result.printedTotal)
+    .filter(total => total !== null);
+  const qr = photos.map(({ result }) => result.qrTotal).filter(total => total != null);
+  const total = printed.at(-1) ?? qr.at(-1) ?? null;
+  const conflictingTotals = new Set([...printed, ...qr]).size > 1;
+  const adjustments = photos.flatMap(({ result }) => result.adjustments ?? []);
+  const lines: { row: DraftItem; amount: number | null; overlap: boolean; possibleRepeat: boolean }[] = [];
   let previous: RecognizedItem[] = [];
   for (const { id, result } of photos) {
     const { items } = result;
@@ -40,38 +45,37 @@ export function assembleImport(photos: { id: string; result: RecognizedPhoto }[]
         break;
       }
     }
-    // В розничных чеках одинаковые покупки могут идти целыми группами.
-    // Сохраняем их и просим проверить перекрытие снимков вручную.
-    const possibleOverlap = hasRetailTable ? overlap : 0;
-    if (hasRetailTable) overlap = 0;
     const ambiguous = overlap === 0 && previous.length > 0 && items.length > 0
       && nameKey(previous.at(-1)!.name) === nameKey(items[0].name);
     for (const [index, item] of items.entries()) {
-      if (index < overlap) continue;
-      rows.push({
-        id: id + ':' + index, photoId: id, name: item.name, quantity: String(item.quantity ?? '').replace('.', ','),
-        unit: item.unit ?? '', price: priceText(item.unitAmount),
-        // Для старой версии API допускаем пересчёт после редактирования цены.
-        amount: priceText(item.amount ?? null), byPortion: true,
-        warning: index < possibleOverlap || (index === 0 && ambiguous)
-          ? [item.warning, 'Возможно, эта строка повторяется на соседнем фото.'].filter(Boolean).join(' ')
-          : item.warning ?? undefined,
-        discount: item.discount ?? undefined,
+      lines.push({
+        row: {
+          id: id + ':' + index, photoId: id, name: item.name, quantity: String(item.quantity ?? '').replace('.', ','),
+          unit: item.unit ?? '', price: priceText(item.unitAmount),
+          amount: priceText(item.amount ?? null), byPortion: true, warning: item.warning ?? undefined,
+          discount: item.discount ?? undefined,
+        },
+        amount: recognizedAmount(item), overlap: index < overlap, possibleRepeat: index === 0 && ambiguous,
       });
     }
     previous = items;
   }
-  const printed = photos.map(({ result }) => result.printedTotal === undefined ? result.total : result.printedTotal)
-    .filter(total => total !== null);
-  const qr = photos.map(({ result }) => result.qrTotal).filter(total => total != null);
+  const reconciles = (sum: number) => total !== null && (sum === total || reconcilesDifference(sum - total, adjustments));
+  const fullSum = lines.reduce((sum, line) => sum + (line.amount ?? 0), 0);
+  const withoutOverlap = lines.reduce((sum, line) => sum + (line.overlap ? 0 : (line.amount ?? 0)), 0);
+  // Одинаковая группа может быть ещё одной покупкой. Снимаем перекрытие, только когда его подтверждает итог.
+  const dropOverlap = !conflictingTotals && lines.every(line => line.amount !== null) &&
+    !reconciles(fullSum) && reconciles(withoutOverlap);
+  const rows = lines.filter(line => !line.overlap || !dropOverlap).map(({ row, overlap, possibleRepeat }) =>
+    overlap || possibleRepeat ? { ...row, warning: [row.warning, 'Возможно, эта строка повторяется на соседнем фото.'].filter(Boolean).join(' ') } : row);
   return {
     rows,
-    total: printed.at(-1) ?? qr.at(-1) ?? null,
+    total,
     printedTotal: printed.at(-1) ?? null,
     qrTotal: qr.at(-1) ?? null,
     subtotal: photos.map(({ result }) => result.subtotal).filter(subtotal => subtotal != null).at(-1) ?? null,
-    conflictingTotals: new Set([...printed, ...qr]).size > 1,
-    adjustments: photos.flatMap(({ result }) => result.adjustments ?? []),
+    conflictingTotals,
+    adjustments,
     warnings: [...new Set(photos.flatMap(({ result }) => result.warnings ?? []))],
     hasReceiptEvidence: photos.some(({ result }) => result.hasReceiptEvidence),
   };

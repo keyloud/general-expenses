@@ -1,0 +1,149 @@
+{
+  "model": "anthropic/claude-haiku-5-5",
+  "thinking": {
+    "type": "disabled"
+  },
+  "max_tokens": 8192,
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Верни JSON по схеме. Прочитай только кассовый чек, гостевой счёт или фрагмент чека на фотографии. Исключи меню, банковский слип, рекламу, НДС, итоги по продавцам и бонусы.\nСначала определи границы каждой позиции по печати. Если название и числа на разных строках, сопоставь ячейки по расположению относительно заголовков колонок. Не переноси количество или цену к соседнему товару. Сохрани отдельные повторные покупки и порядок строк.\nquantity и unit бери только из графы количества. Вес или объём в названии относится к названию товара. Отличай цену за единицу от суммы строки. Для денег записывай целые копейки. Сохраняй явно напечатанный ноль. Нечитаемые поля заполни null, не подгоняй суммы под итог. original_unit_price_kopecks — явно указанная цена за единицу до скидки. discount_kopecks — явно указанная скидка на позицию положительным числом. Если эти поля не напечатаны или неоднозначны, верни null.\ntotal_kopecks и subtotal_kopecks — напечатанные общий итог к оплате и подытог до общих поправок, если видны. Не вычисляй их. adjustments перечисляет явно напечатанные общие скидки, наценки и округление. Скидка отрицательная, наценка положительная, знак округления null, если не читается. included_in_items — true, когда общая сумма скидки уже учтена в напечатанных ценах или суммах позиций.\ndocument_type: purchase — кассовый чек прихода; bill — гостевой счёт с заказанными позициями; fragment — часть такого чека; non_purchase — возврат, расход или коррекция; other — неподходящий или нечитаемый документ."
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": ""
+          }
+        }
+      ]
+    }
+  ],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "receipt",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {
+          "document_type": {
+            "type": "string",
+            "enum": [
+              "purchase",
+              "bill",
+              "fragment",
+              "non_purchase",
+              "other"
+            ]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "quantity": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "unit": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "unit_price_kopecks": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "amount_kopecks": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+              },
+              "original_unit_price_kopecks": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "discount_kopecks": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+                }
+              },
+              "required": [
+                "name",
+                "quantity",
+                "unit",
+                "unit_price_kopecks",
+              "amount_kopecks",
+              "original_unit_price_kopecks",
+              "discount_kopecks"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "total_kopecks": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "subtotal_kopecks": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "adjustments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "label": {
+                  "type": "string"
+                },
+                "amount_kopecks": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "included_in_items": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "label",
+                "amount_kopecks",
+                "included_in_items"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "document_type",
+          "items",
+          "total_kopecks",
+          "subtotal_kopecks",
+          "adjustments"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

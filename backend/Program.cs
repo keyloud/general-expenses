@@ -45,7 +45,7 @@ var connection = builder.Configuration.GetConnectionString("Expenses")
 builder.Services.AddDbContext<ExpensesDbContext>(options => options.UseNpgsql(connection));
 builder.Services.AddScoped<ReceiptStore>();
 builder.Services.AddScoped<InvitationStore>();
-builder.Services.AddHttpClient<IReceiptRecognizer, PaddleReceiptRecognizer>(c => c.Timeout = TimeSpan.FromSeconds(90))
+builder.Services.AddHttpClient<IReceiptRecognizer, HaikuReceiptRecognizer>(c => c.Timeout = TimeSpan.FromSeconds(90))
     .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddRateLimiter(options =>
 {

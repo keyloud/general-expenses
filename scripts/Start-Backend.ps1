@@ -2,7 +2,7 @@ param([switch]$Migrate, [string]$ImportReceipt)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $settings = Get-Content (Join-Path $projectRoot '.local/database.json') -Raw | ConvertFrom-Json
-$names = @('ConnectionStrings__Expenses', 'Telegram__BotToken', 'Auth__LocalKey', 'Auth__KeysPath', 'Auth__AllowHttp', 'DOTNET_CLI_HOME', 'NUGET_PACKAGES')
+$names = @('ConnectionStrings__Expenses', 'Telegram__BotToken', 'Auth__LocalKey', 'Auth__KeysPath', 'Auth__AllowHttp', 'DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'Timeweb__ApiKey')
 $previous = @{}
 foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
@@ -32,10 +32,7 @@ try {
     } elseif ($ImportReceipt) {
         dotnet run --no-launch-profile --project "$projectRoot/backend/GeneralExpenses.Api.csproj" -- --import-receipt $ImportReceipt
     } else {
-        if (Test-Path "$projectRoot/.local/ocr-venv/Scripts/python.exe") {
-            try { & "$PSScriptRoot/Start-ReceiptOcr.ps1" }
-            catch { Write-Warning $_.Exception.Message }
-        }
+        & "$PSScriptRoot/Use-LocalTimewebKey.ps1"
         dotnet run --no-launch-profile --project "$projectRoot/backend/GeneralExpenses.Api.csproj" --urls http://127.0.0.1:5080
     }
     if ($LASTEXITCODE -ne 0) { throw 'Команда сервера завершилась с ошибкой.' }
