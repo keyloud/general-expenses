@@ -177,6 +177,15 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .HasColumnType("bigint")
                         .HasDefaultValue(-1L);
 
+                    b.Property<string>("PaymentBank")
+                        .HasColumnType("text");
+
+                    b.Property<string>("PaymentPhone")
+                        .HasColumnType("text");
+
+                    b.Property<string>("PaymentUrl")
+                        .HasColumnType("text");
+
                     b.Property<long>("Revision")
                         .IsConcurrencyToken()
                         .HasColumnType("bigint");
@@ -230,6 +239,12 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("OwnerLink")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ParseMode")
+                        .HasColumnType("text");
+
+                    b.Property<string>("PaymentUrl")
                         .HasColumnType("text");
 
                     b.Property<string>("ReceiptId")

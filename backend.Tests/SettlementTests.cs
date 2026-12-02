@@ -50,7 +50,8 @@ public sealed partial class PostgresTests
         await AsAdmin(s => s.AdminConfirmAsync(id, null, Version(before), true));
         Assert.Equal(409, (await Assert.ThrowsAsync<ReceiptException>(() => AsAdmin(s =>
             s.AdminConfirmAsync(id, people[1].Id, Version(receipt), false)))).Status);
-        var message = Assert.Single(await db.Messages.AsNoTracking().ToArrayAsync());
+        var message = await db.Messages.AsNoTracking().SingleAsync(m => m.ChatId == 101);
+        Assert.Contains("К оплате: 500,00", (await db.Messages.SingleAsync(m => m.ChatId == 202)).Text);
         Assert.Equal(101, message.ChatId);
         Assert.Contains("Автор — 0,00", message.Text);
         Assert.Contains("Борис — 500,00", message.Text);
@@ -82,7 +83,7 @@ public sealed partial class PostgresTests
         var messages = await db.Messages.AsNoTracking().ToDictionaryAsync(m => m.ChatId);
         Assert.Contains("Ира — 400,00", messages[101].Text);
         Assert.DoesNotContain("Аня", messages[101].Text);
-        Assert.Contains("Итого к переводу: 0,00", messages[202].Text);
+        Assert.Contains("К оплате: 0,00", messages[202].Text);
     }
 
     [PostgresFact]
@@ -94,7 +95,7 @@ public sealed partial class PostgresTests
             new UserEntity { Id = 202, Name = "Борис" });
         await db.SaveChangesAsync();
         var owner = new ReceiptStore(db, new TestUser(101));
-        var receipt = await owner.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Бар", Participants = ["Аня", "Борис"] });
+        var receipt = await owner.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Бар <&>", PaymentPhone = "+7 999 123-45-67", PaymentBank = "А & Б", PaymentUrl = "https://pay.example/receipt", Participants = ["Аня", "Борис"] });
         var id = receipt.Id;
         var a = receipt.Participants[0].Id;
         var b = receipt.Participants[1].Id;
@@ -150,9 +151,13 @@ public sealed partial class PostgresTests
         var messages = await db.Messages.AsNoTracking().OrderBy(m => m.ChatId).ToArrayAsync();
         Assert.Equal(2, messages.Length);
         Assert.Contains("Пиво · 2 шт.", messages[0].Text);
-        Assert.Contains("Пицца · 1/2 части", messages[0].Text);
+        Assert.Contains("Пицца · 1/2 порции", messages[0].Text);
         Assert.Contains("Ваша доля: 900,01", messages[0].Text);
-        Assert.Contains("Итого к переводу: 600,00", messages[1].Text);
+        Assert.Contains("К оплате: 600,00", messages[1].Text);
+        Assert.Contains("Бар &lt;&amp;&gt;", messages[1].Text);
+        Assert.Contains("<code>+7 999 123-45-67</code>", messages[1].Text);
+        Assert.Contains("А &amp; Б", messages[1].Text);
+        Assert.Equal("https://pay.example/receipt", messages[1].PaymentUrl);
         Assert.Equal("https://t.me/owner", messages[1].OwnerLink);
 
         var services = new ServiceCollection();
@@ -175,7 +180,11 @@ public sealed partial class PostgresTests
         {
             Assert.Equal("/sendMessage", request.RequestUri!.AbsolutePath);
             var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
-            Assert.Equal("https://t.me/owner", payload.GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0].GetProperty("url").GetString());
+            Assert.Equal("HTML", payload.GetProperty("parse_mode").GetString());
+            var rows = payload.GetProperty("reply_markup").GetProperty("inline_keyboard").EnumerateArray().ToArray();
+            Assert.Equal("https://t.me/owner", rows[^1][0].GetProperty("url").GetString());
+            if (payload.GetProperty("chat_id").GetInt64() == 202)
+                Assert.Equal("https://pay.example/receipt", rows[0][0].GetProperty("url").GetString());
             ChatIds.Add(payload.GetProperty("chat_id").GetInt64());
             return new HttpResponseMessage(HttpStatusCode.OK);
         }

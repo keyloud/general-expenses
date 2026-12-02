@@ -89,6 +89,9 @@ function DeleteReceiptDialog({ receipt, onCancel, onDeleted, onRefresh }: {
 
 function CreateReceiptForm({ onCancel }: { onCancel: () => void }) {
   const [title, setTitle] = useState('');
+  const [paymentPhone, setPaymentPhone] = useState('');
+  const [paymentBank, setPaymentBank] = useState('');
+  const [paymentUrl, setPaymentUrl] = useState('');
   const [names, setNames] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -105,7 +108,8 @@ function CreateReceiptForm({ onCancel }: { onCancel: () => void }) {
     }
     sending.current = true; setBusy(true); setError('');
     try {
-      const receipt = await requestJson<Receipt>('/receipts', 'POST', { requestId, title: title.trim(), participants });
+      const receipt = await requestJson<Receipt>('/receipts', 'POST', { requestId, title: title.trim(), participants,
+        paymentPhone: paymentPhone.trim() || null, paymentBank: paymentBank.trim() || null, paymentUrl: paymentUrl.trim() || null });
       window.location.hash = `/receipts/${receipt.id}`;
     } catch (cause) {
       setError(cause instanceof ApiError ? cause.message : 'Нет связи с сервером. Данные формы сохранены — можно повторить попытку.');
@@ -119,6 +123,14 @@ function CreateReceiptForm({ onCancel }: { onCancel: () => void }) {
         <div><label htmlFor="receipt-people">Участники — каждый с новой строки</label><textarea id="receipt-people" value={names} required rows={4} maxLength={1300} placeholder={'Аня\nБорис\nВика'} onChange={e => setNames(e.target.value)} /><p>От 1 до 12 человек. Добавьте и себя.</p></div>
       </div>
       {error && <p className={s.error} role="alert">{error}</p>}
+      <details>
+        <summary>Реквизиты для перевода (по желанию)</summary>
+        <div className={s.createFields}>
+          <div><label htmlFor="payment-phone">Телефон получателя</label><input id="payment-phone" type="tel" maxLength={32} value={paymentPhone} onChange={e => setPaymentPhone(e.target.value)} /></div>
+          <div><label htmlFor="payment-bank">Банк</label><input id="payment-bank" maxLength={100} value={paymentBank} onChange={e => setPaymentBank(e.target.value)} /></div>
+          <div><label htmlFor="payment-url">Ссылка банка для перевода</label><input id="payment-url" type="url" pattern="https://.+" maxLength={512} value={paymentUrl} onChange={e => setPaymentUrl(e.target.value)} /></div>
+        </div>
+      </details>
       <button type="submit" className={s.addButton}>{busy ? 'Создаём…' : 'Создать и открыть'}</button><button type="button" className={s.cancelEdit} onClick={onCancel}>Отмена</button>
     </fieldset>
   </form>;

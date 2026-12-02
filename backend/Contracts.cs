@@ -67,5 +67,8 @@ public sealed class CreateReceiptRequest
 {
     [Required] public Guid? RequestId { get; init; }
     [Required, StringLength(100)] public string? Title { get; init; }
+    [StringLength(32), Phone] public string? PaymentPhone { get; init; }
+    [StringLength(100)] public string? PaymentBank { get; init; }
+    [StringLength(512)] public string? PaymentUrl { get; init; }
     [Required, MinLength(1), MaxLength(12)] public string[]? Participants { get; init; }
 }

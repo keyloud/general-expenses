@@ -11,6 +11,9 @@ public sealed class UserEntity
 public sealed class ReceiptEntity
 {
     public string Id { get; set; } = "demo";
+    public string? PaymentPhone { get; set; }
+    public string? PaymentBank { get; set; }
+    public string? PaymentUrl { get; set; }
     public long OwnerUserId { get; set; } = -1;
     public string Title { get; set; } = "Ужин с друзьями";
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -79,6 +82,8 @@ public sealed class ReceiptMessage
     public required string ReceiptId { get; set; }
     public long ChatId { get; set; }
     public required string Text { get; set; }
+    public string? ParseMode { get; set; }
+    public string? PaymentUrl { get; set; }
     public string? OwnerLink { get; set; }
     public DateTimeOffset NextAttempt { get; set; }
 }

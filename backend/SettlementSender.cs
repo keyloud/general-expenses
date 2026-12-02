@@ -38,17 +38,21 @@ public sealed class SettlementSender(IServiceScopeFactory scopes, IHttpClientFac
             """).ToListAsync(ct);
         var msg = rows.SingleOrDefault();
         if (msg is null) return false;
-        var keyboard = msg.OwnerLink is null ? null : new { inline_keyboard = new[] { new[] {
-            new { text = "Написать создателю счёта", url = msg.OwnerLink } } } };
-        using var response = await client.PostAsJsonAsync("sendMessage", new { chat_id = msg.ChatId, text = msg.Text, reply_markup = keyboard }, ct);
+        var buttons = new List<object[]>();
+        if (msg.PaymentUrl != null) buttons.Add([new { text = "Перевести", url = msg.PaymentUrl }]);
+        if (msg.OwnerLink != null) buttons.Add([new { text = "Написать создателю счёта", url = msg.OwnerLink }]);
+        var keyboard = buttons.Count == 0 ? null : new { inline_keyboard = buttons };
+        using var response = await client.PostAsJsonAsync("sendMessage", new {
+            chat_id = msg.ChatId, text = msg.Text, parse_mode = msg.ParseMode, reply_markup = keyboard }, ct);
         if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.Forbidden)
             db.Messages.Remove(msg);
         else if (response.StatusCode == HttpStatusCode.BadRequest)
         {
             // Telegram может отклонить кнопку профиля из-за приватности. Сохраняем сам итог.
-            if (msg.OwnerLink != null)
+            if (msg.PaymentUrl != null) msg.PaymentUrl = null;
+            else if (msg.OwnerLink != null)
             {
-                msg.Text += "\nСоздатель счёта: " + msg.OwnerLink;
+                msg.Text += "\nСоздатель счёта: " + (msg.ParseMode == "HTML" ? WebUtility.HtmlEncode(msg.OwnerLink) : msg.OwnerLink);
                 msg.OwnerLink = null;
             }
             else

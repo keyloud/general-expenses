@@ -173,17 +173,26 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var owner = await db.Users.AsNoTracking().SingleAsync(u => u.Id == entity.OwnerUserId, ct);
         var link = owner.Id <= 0 ? null : string.IsNullOrWhiteSpace(owner.Username)
             ? $"tg://user?id={owner.Id}" : $"https://t.me/{owner.Username}";
-        var recipients = entity.Participants.OrderBy(p => p.Position)
-            .GroupBy(p => p.ConfirmedByAdminId ?? p.UserId).Where(g => g.Key > 0);
-        foreach (var group in recipients)
+        var people = entity.Participants.OrderBy(p => p.Position).ToArray();
+        var summaries = people.Where(p => p.ConfirmedByAdminId > 0).GroupBy(p => p.ConfirmedByAdminId!.Value);
+        var summaryRecipients = new HashSet<long>();
+        foreach (var group in summaries)
         {
-            long chatId = group.Key!.Value;
-            var messages = group.Any(p => p.ConfirmedByAdminId.HasValue)
-                ? SettlementMessages.ForAdmin(receipt, group.Select(p => p.Id).ToArray())
-                : SettlementMessages.For(receipt, group.Single().Id, chatId == owner.Id);
-            foreach (var text in messages)
-                db.Messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = chatId,
+            summaryRecipients.Add(group.Key);
+            var ids = people.Where(p => (p.ConfirmedByAdminId ?? p.UserId) == group.Key).Select(p => p.Id).ToArray();
+            foreach (var text in SettlementMessages.ForAdmin(receipt, ids))
+                db.Messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = group.Key,
                     Text = text, OwnerLink = link, NextAttempt = DateTimeOffset.UtcNow });
+        }
+        foreach (var person in people.Where(p => p.UserId > 0 && !summaryRecipients.Contains(p.UserId.Value)))
+        {
+            var isOwner = person.UserId == owner.Id;
+            var canPay = !isOwner && receipt.Result.Totals[person.Id] > 0;
+            foreach (var text in SettlementMessages.For(receipt, person.Id, isOwner, owner.Name,
+                canPay ? entity.PaymentPhone : null, canPay ? entity.PaymentBank : null, canPay && entity.PaymentUrl != null))
+                db.Messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = person.UserId!.Value,
+                    Text = text, OwnerLink = link, ParseMode = "HTML", PaymentUrl = canPay ? entity.PaymentUrl : null,
+                    NextAttempt = DateTimeOffset.UtcNow });
         }
     }
 
@@ -245,6 +254,12 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     public async Task<ReceiptDto> CreateAsync(CreateReceiptRequest request, CancellationToken ct = default)
     {
         var title = request.Title?.Trim();
+        var phone = request.PaymentPhone?.Trim();
+        var bank = request.PaymentBank?.Trim();
+        var paymentUrl = request.PaymentUrl?.Trim();
+        if (paymentUrl != null && (!Uri.TryCreate(paymentUrl, UriKind.Absolute, out var url)
+            || url.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(url.Host) || url.UserInfo.Length > 0))
+            throw new ReceiptException(400, "Введите HTTPS-ссылку на перевод от вашего банка.");
         var names = request.Participants?.Select(x => x?.Trim() ?? "").ToArray() ?? [];
         if (request.RequestId is null || request.RequestId == Guid.Empty || string.IsNullOrEmpty(title) || title.Length > 100
             || names.Length is < 1 or > 12 || names.Any(x => x.Length is < 1 or > 100)
@@ -261,7 +276,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         {
             if (existing.OwnerUserId != current.Id) throw new ReceiptException(404, "Счёт не найден.");
             var sameNames = existing.Participants.OrderBy(x => x.Position).Select(x => x.Name).SequenceEqual(names);
-            if (existing.Title != title || !sameNames) throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
+            if (existing.Title != title || !sameNames || existing.PaymentPhone != phone || existing.PaymentBank != bank || existing.PaymentUrl != paymentUrl) throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
             await transaction.CommitAsync(ct);
             return View(existing);
         }
@@ -273,6 +288,9 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
             0, Guid.NewGuid().ToString(), id, title, DateTimeOffset.UtcNow);
         var entity = ReceiptMapping.Create(snapshot);
         entity.OwnerUserId = current.Id;
+        entity.PaymentPhone = phone;
+        entity.PaymentBank = bank;
+        entity.PaymentUrl = paymentUrl;
         db.Receipts.Add(entity);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);

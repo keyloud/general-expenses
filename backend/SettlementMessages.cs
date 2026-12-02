@@ -5,7 +5,7 @@ namespace GeneralExpenses.Api;
 
 public static class SettlementMessages
 {
-    private static string Money(long kopecks) => (kopecks / 100m).ToString("0.00", CultureInfo.GetCultureInfo("ru-RU")) + " ₽";
+    private static string Money(long kopecks) => (kopecks / 100m).ToString("N2", CultureInfo.GetCultureInfo("ru-RU")) + " ₽";
 
     public static IEnumerable<string> ForAdmin(ReceiptDto receipt, string[] personIds)
     {
@@ -35,15 +35,24 @@ public static class SettlementMessages
         yield return message.Append($"\n\nИтого по участникам: {Money(total)}").ToString();
     }
 
-    public static IEnumerable<string> For(ReceiptDto receipt, string personId, bool owner)
+    public static IEnumerable<string> For(ReceiptDto receipt, string personId, bool owner, string recipient,
+        string? phone, string? bank, bool hasPaymentLink)
     {
-        var header = $"Итог по счёту «{receipt.Title}»";
+        static string Escape(string value) => System.Net.WebUtility.HtmlEncode(value);
+        var person = receipt.Participants.Single(p => p.Id == personId);
+        var label = owner ? "Ваша доля" : "К оплате";
+        var title = $"🍽 <b>Поровну</b>\nСчёт: <b>{Escape(receipt.Title)}</b>";
+        var header = $"{title}\n\n👤 <b>{Escape(person.Name)}</b>\n💰 <b>{label}: {Money(receipt.Result.Totals[personId])}</b>\n\n<b>Ваши позиции:</b>";
         var message = new StringBuilder(header);
         var lines = ReceiptCalculator.Lines(receipt, personId);
         foreach (var line in lines)
         {
-            var text = $"\n{line.Name} · {line.Share} — {Money(line.Amount)}";
-            // Telegram принимает до 4096 символов. Переносим только целые строки.
+            var share = line.Share switch
+            {
+                "1/1 части" or "1 шт." or "1 порц." => "",
+                _ => " · " + line.Share.Replace(" части", " порции")
+            };
+            var text = $"\n• {Escape(line.Name)}{share} — {Money(line.Amount)}";
             if (message.Length + text.Length > 3900)
             {
                 yield return message.ToString();
@@ -52,7 +61,22 @@ public static class SettlementMessages
             message.Append(text);
         }
         if (lines.Length == 0) message.Append("\nВы не выбирали позиций.");
-        var label = owner ? "Ваша доля" : "Итого к переводу";
-        yield return message.Append($"\n\n{label}: {Money(receipt.Result.Totals[personId])}").ToString();
+        if (!owner && receipt.Result.Totals[personId] > 0)
+        {
+            var footer = new StringBuilder($"\n\n📲 <b>Получатель:</b> {Escape(recipient)}");
+            if (!string.IsNullOrWhiteSpace(phone)) footer.Append($"\n📱 <b>Телефон:</b> <code>{Escape(phone)}</code>");
+            if (!string.IsNullOrWhiteSpace(bank)) footer.Append($"\n🏦 <b>Банк:</b> {Escape(bank)}");
+            if (!string.IsNullOrWhiteSpace(phone))
+                footer.Append(hasPaymentLink
+                    ? "\n\nЕсли оплата через кнопку недоступна — скопируйте номер телефона и переведите вручную."
+                    : "\n\nСкопируйте номер телефона для перевода.");
+            if (message.Length + footer.Length > 3900)
+            {
+                yield return message.ToString();
+                message = new StringBuilder(title);
+            }
+            message.Append(footer);
+        }
+        yield return message.ToString();
     }
 }
