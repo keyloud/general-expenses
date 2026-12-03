@@ -1,13 +1,21 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ApiError, requestJson } from './api';
+import { UserRound } from 'lucide-react';
+import { Actions } from './ui';
+import { routeTelegramInvite } from './Invitations';
+import { NotificationPermissionProvider, type WriteAccess } from './NotificationPermission';
 import s from './App.module.css';
 
-type User = { id: string; name: string; username: string | null; isLocal: boolean };
+type User = { id: string; name: string; username: string | null; isLocal: boolean;
+  writeAccess: WriteAccess; startParam: string | null };
 declare global {
   interface Window {
     Telegram?: { WebApp: {
       initData: string; ready(): void; expand(): void;
       isVersionAtLeast?(version: string): boolean;
+      requestWriteAccess?(callback: (allowed: boolean) => void): void;
+      showConfirm?(message: string, callback: (confirmed: boolean) => void): void;
+      openTelegramLink?(url: string): void;
       shareMessage?(id: string, callback: (sent: boolean) => void): void;
     } };
   }
@@ -28,13 +36,16 @@ async function enter(): Promise<User> {
   catch { /* Неверные данные далее отклонит сервер. */ }
   try {
     const existing = await requestJson<User>('/auth/me');
-    if (!existing.isLocal && existing.id === expectedId) return existing;
+    if (!existing.isLocal && existing.id === expectedId) {
+      try { return await requestJson<User>('/auth/telegram-context', 'POST', { initData: telegram.initData }); }
+      catch { return existing; } // Даже просроченный параметр запуска не отзывает рабочую cookie.
+    }
   } catch (cause) {
     if (!(cause instanceof ApiError) || cause.status !== 401) throw cause;
   }
   return requestJson<User>('/auth/telegram', 'POST', { initData: telegram.initData });
 }
-export function AuthGate({ children }: { children: ReactNode }) {
+export function AuthGate({ children }: { children: (user: User) => ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -43,9 +54,27 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const inTelegram = Boolean(window.Telegram?.WebApp.initData);
   const localDevelopment = import.meta.env.DEV;
   useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => {
+      // iOS может менять только видимую высоту при открытии клавиатуры.
+      document.documentElement.style.setProperty('--visible-height', viewport.scale === 1 ? `${viewport.height}px` : '100dvh');
+    };
+    update();
+    viewport.addEventListener('resize', update);
+    return () => {
+      viewport.removeEventListener('resize', update);
+      document.documentElement.style.removeProperty('--visible-height');
+    };
+  }, []);
+  useEffect(() => {
     let active = true;
     initialLogin ??= enter();
-    initialLogin.then(value => { if (active) setUser(value); }).catch(cause => {
+    initialLogin.then(value => {
+      if (!active) return;
+      routeTelegramInvite(value.startParam);
+      setUser(value);
+    }).catch(cause => {
       if (active && (inTelegram || !(cause instanceof ApiError) || cause.status !== 401))
         setError(cause instanceof ApiError ? cause.message : 'Не удалось связаться с сервером.');
     }).finally(() => { if (active) setLoading(false); });
@@ -69,16 +98,26 @@ export function AuthGate({ children }: { children: ReactNode }) {
     finally { setBusy(false); }
   }
   if (user) return <>
-    <div className={s.accountBar}><span>{user.name}{user.isLocal ? ' · локальный аккаунт' : ''}</span>
-      <button disabled={busy} onClick={logout}>Выйти</button>{error && <span role="alert">{error}</span>}</div>
-    {children}
+    <header className={s.header}>
+      <a className={s.brand} href="#/" aria-label="Поровну — мои счета">
+        <img src="/brand/icon.png" alt="" width={38} height={38} />
+        <img src="/brand/wordmark.png" alt="" width={102} height={34} />
+      </a>
+      <Actions label="Аккаунт" trigger={<UserRound />}>{() => <>
+        <small>{user.name}{user.isLocal ? ' · локальный аккаунт' : ''}</small>
+        <button disabled={busy} type="button" onClick={logout}>Выйти</button>
+      </>}</Actions></header>
+    {error && <p className={s.errorBox} role="alert">{error}</p>}
+    <NotificationPermissionProvider key={user.id} userId={user.id} access={user.writeAccess} local={user.isLocal}>
+      {children(user)}
+    </NotificationPermissionProvider>
   </>;
   return <main className={s.page}>
-    <header className={s.header}><a className={s.brand} href="#/"><span className={s.logo}>÷</span> поровну</a></header>
+    <a className={s.brand} href="#/">
+      <img src="/brand/logo.png" alt="Поровну" width={180} height={60} />
+    </a>
     <section className={s.loginCard} aria-labelledby="login-title">
-      <span className={s.eyebrow}>Своя компания. Свои счета.</span>
-      <h1 id="login-title">Всё начинается<br/>с одного ужина.</h1>
-      <p>Сохраняйте общие расходы и делите чек по выбранным блюдам.</p>
+      <h1 id="login-title">Вход в «Поровну»</h1>
       {loading ? <p role="status">Проверяем вход…</p> : <>
         {inTelegram ? <><p>Для повторного входа закройте Mini App и откройте его заново.</p>
           <button className={s.addButton} onClick={() => window.location.reload()}>Повторить подключение</button></> :

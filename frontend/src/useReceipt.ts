@@ -1,10 +1,11 @@
 import { HubConnectionBuilder, HubConnectionState } from '@microsoft/signalr';
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, requestReceipt, type Receipt } from './api';
+import { ApiError, receiptPhotoForm, requestReceipt, type Receipt } from './api';
 
 // Ответ на запись и фоновый GET могут прийти в любом порядке.
 function latest(previous: Receipt | null, next: Receipt) {
-  return previous?.instanceId === next.instanceId && previous.revision > next.revision ? previous : next;
+  if (previous?.instanceId !== next.instanceId || !previous) return next;
+  return previous.revision > next.revision ? previous : next;
 }
 
 export function useReceipt(receiptId: string) {
@@ -16,15 +17,16 @@ export function useReceipt(receiptId: string) {
   const inFlight = useRef(false);
   const removed = useRef(false);
 
-  async function perform(path = '', method = 'GET', data?: object): Promise<boolean> {
+  async function perform(path = '', method = 'GET', data?: object, photos?: File[]): Promise<boolean> {
     if (inFlight.current) return false;
     inFlight.current = true;
     setBusy(true);
     setError('');
     try {
-      const body = method === 'GET' ? undefined : {
+      const payload = {
         ...data, revision: receipt?.revision, instanceId: receipt?.instanceId,
       };
+      const body = method === 'GET' ? undefined : photos ? receiptPhotoForm(photos, payload) : payload;
       const next = await requestReceipt(receiptId, path, method, body);
       // Список, участники и итог заменяются вместе одним подтверждённым снимком сервера.
       if (!removed.current) setReceipt(previous => latest(previous, next));

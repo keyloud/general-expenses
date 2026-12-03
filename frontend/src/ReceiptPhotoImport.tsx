@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { ApiError, recognizeReceiptPhoto } from './api';
+import { Camera, ImageOff, Pencil, Plus, Trash2 } from 'lucide-react';
+import { ApiError, maxReceiptPhotos as maxPhotos, maxReceiptPhotoBytes as maxBytes, recognizeReceiptPhoto } from './api';
 import { money } from './receipt';
 import { assembleImport, draftWithOverallAdjustment, reconcilesDifference, toImportItem,
   type DraftItem, type ImportItem, type RecognizedPhoto } from './receiptImport';
 import s from './ReceiptPhotoImport.module.css';
+import app from './App.module.css';
+import { IconButton, RefreshButton, ScreenTitle } from './ui';
+import { SortablePhotos } from './SortablePhotos';
 
-const maxPhotos = 5;
-const maxBytes = 4 * 1024 * 1024;
 const splitError = 'Для режима «По порциям» нужно от 1 до 999 порций с одинаковой ценой в целых копейках. Проверьте сумму и количество или выберите «Поровну».';
 type Photo = { id: string; file: File; url: string; result?: RecognizedPhoto; error?: string };
 type Props = {
@@ -15,23 +17,22 @@ type Props = {
   locked: boolean;
   busy: boolean;
   error: string;
-  onSave: (importId: string, items: ImportItem[]) => Promise<boolean>;
+  onSave: (importId: string, items: ImportItem[], photos: File[]) => Promise<boolean>;
   onReload: () => Promise<boolean>;
   onClose: (savedCount?: number) => void;
 };
 
-function Preview({ photo, alt }: { photo: Photo; alt: string }) {
+function Preview({ photo, alt, compact = false }: { photo: Photo; alt: string; compact?: boolean }) {
   const [unavailable, setUnavailable] = useState(false);
-  return unavailable ? <span className={s.noPreview}>Просмотр фото недоступен на этом устройстве</span>
+  return unavailable ? (compact ? <ImageOff /> : <span className={s.noPreview}>Просмотр фото недоступен на этом устройстве</span>)
     : <img src={photo.url} alt={alt} onError={() => setUnavailable(true)} />;
 }
 
 export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSave, onReload, onClose }: Props) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const camera = useRef<HTMLInputElement>(null);
   const files = useRef<HTMLInputElement>(null);
   const source = useRef<HTMLDetailsElement>(null);
-  const fileTarget = useRef<string | null>(null);
+  const content = useRef<HTMLElement>(null);
+  const editor = useRef<HTMLFormElement>(null);
   const urls = useRef(new Set<string>());
   const abort = useRef<AbortController | null>(null);
   const [importId] = useState(() => crypto.randomUUID());
@@ -49,15 +50,12 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
   const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
-    const modal = dialog.current!;
     const currentUrls = urls.current;
-    modal.showModal();
     return () => {
       abort.current?.abort();
       // Оригиналы доступны в браузере только пока открыт импорт.
       for (const url of currentUrls) URL.revokeObjectURL(url);
       currentUrls.clear();
-      modal.close();
     };
   }, []);
 
@@ -66,44 +64,25 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
     urls.current.delete(photo.url);
   }
 
-  function pick(input: HTMLInputElement | null, replace?: string) {
-    fileTarget.current = replace ?? null;
-    input?.click();
-  }
-
   function selected(event: ChangeEvent<HTMLInputElement>) {
     const chosen = Array.from(event.target.files ?? []);
     event.target.value = '';
-    const replace = fileTarget.current;
-    if (!chosen.length) return;
-    const added = replace ? chosen.slice(0, 1) : chosen;
-    if (!replace && photos.length + added.length > maxPhotos) {
+    if (!chosen.length || locked || working) return;
+    if (photos.length + chosen.length > maxPhotos) {
       setProblem('Можно добавить до пяти снимков. Выберите меньше файлов.');
       return;
     }
-    if (added.some(photo => photo.size < 12 || photo.size > maxBytes)) {
+    if (chosen.some(photo => photo.size < 12 || photo.size > maxBytes)) {
       setProblem('Выберите фото размером до 4 МБ каждое.');
       return;
     }
-    const next = added.map(file => {
+    const next = chosen.map(file => {
       const url = URL.createObjectURL(file);
       urls.current.add(url);
       return { id: crypto.randomUUID(), file, url };
     });
-    if (replace) {
-      const old = photos.find(photo => photo.id === replace);
-      if (old) release(old);
-      setPhotos(photos.map(photo => photo.id === replace ? next[0] : photo));
-    } else setPhotos([...photos, ...next]);
-    setOriginal(next[0].id);
+    setPhotos([...photos, ...next]);
     setProblem('');
-  }
-
-  function move(index: number, offset: number) {
-    const next = photos.slice();
-    const other = index + offset;
-    [next[index], next[other]] = [next[other], next[index]];
-    setPhotos(next);
   }
 
   function removePhoto(photo: Photo) {
@@ -165,6 +144,14 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
     setEditError('');
   }
 
+  useEffect(() => {
+    content.current?.scrollTo(0, 0);
+  }, [step]);
+
+  useEffect(() => {
+    if (edit) editor.current?.querySelector('input')?.focus();
+  }, [edit?.id]);
+
   function applyEdit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!edit) return;
@@ -212,7 +199,7 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
   async function save() {
     if (!valid || (needsAcknowledgement && !acceptDifference)) return;
     setSaveFailed(false);
-    if (await onSave(importId, validItems)) onClose(validItems.length);
+    if (await onSave(importId, validItems, photos.map(photo => photo.file))) onClose(validItems.length);
     else setSaveFailed(true);
   }
 
@@ -220,76 +207,76 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
     if (changed && !window.confirm('При повторной сборке списка исправления черновика будут сброшены. Вернуться к снимкам?')) return;
     setStep('photos');
     setEdit(null);
-    setOriginal(photos[0]?.id ?? null);
+    setOriginal(null);
   }
 
-  return <dialog ref={dialog} className={s.dialog} aria-labelledby="photo-import-title"
-    onCancel={e => { e.preventDefault(); if (!busy) onClose(); }}>
-    <header className={s.header}>
-      <div><p>{title}</p><h2 id="photo-import-title">{step === 'photos' ? 'Добавить из фото' : 'Проверьте позиции'}</h2></div>
-      <button disabled={busy} className={s.close} type="button" onClick={() => onClose()} aria-label="Закрыть импорт">×</button>
-    </header>
-    <div className={s.body}>
-      {locked && <p className={s.notice} role="alert">Чек сейчас закрыт для редактирования.</p>}
+  const rowWarnings = draft.flatMap(row => row.warning ? [row.warning] : []);
+  const commonRowWarnings = [...new Set(rowWarnings.filter((warning, index) => rowWarnings.indexOf(warning) !== index))]
+    .filter(warning => !warnings.includes(warning));
+  return <div className={app.screen}>
+    <main ref={content} className={app.page}>
+      <ScreenTitle title={step === 'photos' ? 'Добавить из фото' : 'Проверить позиции'} detail={title}
+        onBack={busy ? undefined : step === 'photos' ? () => onClose() : backToPhotos} />
+      {locked && <p className={app.errorBox} role="alert">Чек сейчас закрыт для редактирования.</p>}
       {step === 'photos' ? <>
-        <input ref={camera} type="file" accept="image/*" capture="environment" onChange={selected} hidden />
         <input ref={files} type="file" accept="image/*,.heic,.heif" multiple onChange={selected} hidden />
-        {photos.length === 0
-          ? <p className={s.empty}>Снимите чек целиком или разделите длинный чек на несколько фото.</p>
-          : <ol className={s.photos} aria-label="Снимки по порядку">{photos.map((photo, index) =>
-            <li key={photo.id} className={s.photo}>
-              <button className={s.tinyPreview} type="button" aria-label={`Увеличить фото ${index + 1}`}
-                aria-pressed={photo.id === original} onClick={() => setOriginal(photo.id)}><Preview photo={photo} alt="" /></button>
-              <div className={s.photoInfo}>
-                <strong>Фото {index + 1}</strong>
-                {photo.result && <span>Распознано ✓</span>}
-                {photo.error && <span className={s.photoError}>{photo.error}</span>}
-                <div className={s.photoActions}>
-                  <button type="button" disabled={!!working} onClick={() => pick(files.current, photo.id)}>Заменить</button>
-                  <button type="button" disabled={!!working} onClick={() => removePhoto(photo)}>Убрать</button>
-                  <button type="button" disabled={!!working || index === 0} onClick={() => move(index, -1)}
-                    aria-label={`Переместить фото ${index + 1} выше`}>↑</button>
-                  <button type="button" disabled={!!working || index === photos.length - 1} onClick={() => move(index, 1)}
-                    aria-label={`Переместить фото ${index + 1} ниже`}>↓</button>
-                </div>
+        <div className={app.between}><h2>Фотографии чека</h2><small>{photos.length} из {maxPhotos}</small></div>
+        {photos.length === 0 ? <p className={app.empty}>Добавьте первый снимок чека</p> :
+          <SortablePhotos photos={photos} locked={locked || Boolean(working)} onChange={setPhotos} onRemove={removePhoto}
+            renderPhoto={(photo, index, overlay) => <>
+              {overlay ? <span className={s.tinyPreview}><Preview photo={photo} alt="" compact /></span> :
+                <button className={s.tinyPreview} type="button" aria-label={`Увеличить фото ${index + 1}`}
+                  aria-pressed={photo.id === original} onClick={() => setOriginal(photo.id === original ? null : photo.id)}>
+                  <Preview photo={photo} alt="" compact />
+                </button>}
+              <div className={s.photoInfo}><strong>Фото {index + 1}</strong>
+                <small className={s.filename} title={photo.file.name}>{photo.file.name}</small>
+                {photo.result && <small>Распознано</small>}
+                {photo.error && <small className={app.error}>{photo.error}</small>}
               </div>
-            </li>)}</ol>}
-        {selectedPhoto && <div className={s.preview}><Preview key={selectedPhoto.id} photo={selectedPhoto} alt="Выбранная часть бумажного чека" /></div>}
-        <div className={s.picker}>
-          <button type="button" disabled={locked || !!working || photos.length >= maxPhotos} onClick={() => pick(camera.current)}>Сфотографировать</button>
-          <button type="button" disabled={locked || !!working || photos.length >= maxPhotos} onClick={() => pick(files.current)}>Выбрать фото</button>
-        </div>
-        <p className={s.hint}>{photos.length} из {maxPhotos} · до 4 МБ каждое. Для длинного чека захватите 2–3 строки с предыдущего кадра.</p>
-        {problem && <p className={s.notice} role="alert">{problem}</p>}
+            </>} />}
+        {selectedPhoto && <div className={s.preview}><Preview key={selectedPhoto.id} photo={selectedPhoto} alt="Часть бумажного чека" /></div>}
+        <button className={s.addPhoto} type="button" disabled={locked || !!working || photos.length >= maxPhotos}
+          onClick={() => files.current?.click()}><Camera /> Добавить фото</button>
+        {photos.length > 1 && <small>Перетащите фото за ручку справа, чтобы изменить порядок.</small>}
+        <small>До 4 МБ на фото. Для длинного чека оставляйте 2–3 общие строки на соседних снимках.</small>
+        {problem && <p className={app.errorBox} role="alert">{problem}</p>}
       </> : <>
+        <section className={`${app.paper} ${app.stack}`} aria-label="Сверка сумм">
+          <div className={app.between}><small className={app.paperLabel}>Сумма позиций</small>
+            <strong className={app.money}>{sumKnown ? money(draftSum) : 'Уточните цены'}</strong></div>
+          {recognition?.subtotal != null && <div className={app.between}><small>Подытог на фото</small><span className={app.money}>{money(recognition.subtotal)}</span></div>}
+          <div className={app.between}><small>Итого на фото</small><span className={app.money}>{recognition?.printedTotal == null ? 'Не найдено' : money(recognition.printedTotal)}</span></div>
+          {recognition?.qrTotal != null && <div className={app.between}><small>Итого в фискальном QR</small><span className={app.money}>{money(recognition.qrTotal)}</span></div>}
+          {difference !== null && <p className={difference ? app.error : app.done} role="status">
+            {difference ? 'Расхождение: ' + money(Math.abs(difference)) : 'Суммы совпадают'}
+          </p>}
+          {recognition?.conflictingTotals && <p className={app.error}>Найдены разные итоги. Сверьте снимки и фискальный QR.</p>}
+          {warnings.map(warning => <p key={warning} className={app.error}>{warning}</p>)}
+          {commonRowWarnings.map(warning => <p className={app.error} key={warning}>{warning}</p>)}
+          {splitConflicts.includes(true) && <p className={app.error}>{splitError}</p>}
+          {explainedDifference && <p className={app.error}>Разница объясняется скидками, наценками или округлением из чека.</p>}
+          {canApplyAdjustment && <button className={app.link} type="button" disabled={Boolean(edit) || busy || locked}
+            onClick={() => {
+              setDraft(draftWithOverallAdjustment(draft, validItems, total!));
+              setChanged(true);
+              setAcceptDifference(false);
+            }}>Распределить разницу по позициям</button>}
+          {needsAcknowledgement && <label className={s.ack}><input type="checkbox" checked={acceptDifference}
+            onChange={e => setAcceptDifference(e.target.checked)} /> Я сверил позиции с фото</label>}
+        </section>
         <details ref={source} className={s.original}>
           <summary>Оригинал чека <small>{photos.length} фото</small></summary>
           <div className={s.photoTabs} aria-label="Оригинальные снимки">{photos.map((photo, index) =>
-            <button type="button" key={photo.id} aria-pressed={(selectedPhoto ?? photos[0]).id === photo.id}
+            <button type="button" key={photo.id} className={app.secondary} aria-pressed={(selectedPhoto ?? photos[0]).id === photo.id}
               onClick={() => setOriginal(photo.id)}>Фото {index + 1}</button>)}</div>
           <div className={s.preview}><Preview key={(selectedPhoto ?? photos[0]).id}
             photo={selectedPhoto ?? photos[0]} alt="Оригинал бумажного чека" /></div>
         </details>
-        <ul className={s.draft} aria-label="Позиции черновика">{draft.map((row, index) =>
-          <li key={row.id}>
-            <button className={s.row} type="button" disabled={busy} onClick={() => openEditor(row)}>
-              <span><strong>{row.name}</strong><small>{row.quantity || 'Количество не прочитано'}{row.unit && ' ' + row.unit}
-                {row.price && ' · ' + row.price + ' ₽ за ед.'}
-                {!!row.discount && ' · скидка ' + money(row.discount)} · {row.byPortion ? 'по порциям' : 'поровну'}</small></span>
-              <strong>{items[index] ? money(items[index].amount) : 'Уточнить'}</strong>
-            </button>
-            {row.warning && <p className={s.rowWarning}>{row.warning}</p>}
-            {splitConflicts[index] && <p className={s.rowWarning}>{splitError}</p>}
-            {row.photoId && <button type="button" className={s.link} onClick={() => {
-              setOriginal(row.photoId!);
-              source.current!.open = true;
-              source.current!.scrollIntoView({ block: 'nearest' });
-            }}>Фото {photos.findIndex(p => p.id === row.photoId) + 1}</button>}
-          </li>)}</ul>
-        {edit ? <form className={s.editor} onSubmit={applyEdit}>
-          <h3>Проверить позицию</h3>
-          <label>Название<input autoFocus required maxLength={100} value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></label>
-          <div className={s.editorFields}>
+        {edit && <form ref={editor} className={`${app.card} ${app.fields}`} onSubmit={applyEdit}>
+          <h2>Проверить позицию</h2>
+          <label>Название<input required maxLength={100} value={edit.name} onChange={e => setEdit({ ...edit, name: e.target.value })} /></label>
+          <div className={app.fieldRow}>
             <label>Количество<input inputMode="decimal" value={edit.quantity}
               onChange={e => setEdit({ ...edit, quantity: e.target.value })} /></label>
             <label>Единица измерения<input maxLength={16} value={edit.unit}
@@ -303,54 +290,59 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
             onChange={e => { setEdit({ ...edit, byPortion: e.target.value === 'portions' }); setEditError(''); }}>
             <option value="portions">По порциям</option><option value="equal">Поровну</option>
           </select></label>
-          {editError && <p className={s.notice} role="alert">{editError}</p>}
-          <div className={s.picker}>
-            <button type="submit">Готово</button>
-            {draft.some(row => row.id === edit.id) && <button type="button" onClick={() => removeRow(edit.id)}>Убрать позицию</button>}
-            <button type="button" onClick={() => setEdit(null)}>Отмена</button>
+          {editError && <p className={app.errorBox} role="alert">{editError}</p>}
+          <div className={app.entryActions}>
+            <button className={app.primary} type="submit" disabled={locked}>Готово</button>
+            <button className={app.secondary} type="button" onClick={() => setEdit(null)}>Отмена</button>
           </div>
-        </form> : <button type="button" className={s.link} disabled={busy || draft.length >= 250} onClick={() => openEditor()}>+ Добавить пропущенную позицию</button>}
-        <button type="button" className={s.link} disabled={busy} onClick={backToPhotos}>Изменить снимки</button>
+        </form>}
+        <div className={app.between}><h2>Распознанные позиции</h2><small>{draft.length}</small></div>
+        <ul className={`${app.paper} ${app.perforatedList} ${s.draft}`} aria-label="Позиции черновика">{draft.map((row, index) =>
+          <li key={row.id} className={app.line}>
+            <div className={app.row}>
+              <div className={`${app.stack} ${app.grow}`}><strong className={app.itemTitle}>{row.name}</strong>
+                <small>{row.quantity || 'Количество не прочитано'}{row.unit && ' ' + row.unit}
+                  {row.price && ' · ' + row.price + ' ₽ за ед.'}
+                  {!!row.discount && ' · скидка ' + money(row.discount)} · {row.byPortion ? 'по порциям' : 'поровну'}</small>
+                <strong className={app.money}>{items[index] ? money(items[index].amount) : 'Уточнить'}</strong>
+              </div>
+              <IconButton label={`Изменить: ${row.name}`} disabled={busy || locked} onClick={() => openEditor(row)}><Pencil /></IconButton>
+              <IconButton label={`Удалить: ${row.name}`} disabled={busy || locked} onClick={() => removeRow(row.id)}><Trash2 /></IconButton>
+            </div>
+            {row.warning && <p className={app.error}>{commonRowWarnings.includes(row.warning) || warnings.includes(row.warning)
+              ? 'Сверьте с оригиналом' : row.warning}</p>}
+            {splitConflicts[index] && <p className={app.error}>Проверьте режим распределения</p>}
+            {row.photoId && <button type="button" className={app.link} onClick={() => {
+              setOriginal(row.photoId!);
+              source.current!.open = true;
+              source.current!.scrollIntoView({ block: 'nearest' });
+            }}>Фото {photos.findIndex(p => p.id === row.photoId) + 1}</button>}
+          </li>)}</ul>
+        {!edit && <button type="button" className={app.link} disabled={busy || locked || draft.length >= 250}
+          onClick={() => openEditor()}><Plus /> Добавить позицию</button>}
         {adjustments.length > 0 && <details className={s.original}>
           <summary>Скидки, наценки и округление</summary>
-          {adjustments.map((adjustment, index) => <p key={index} className={s.sum}>
+          {adjustments.map((adjustment, index) => <p key={index} className={app.between}>
             <span>{adjustment.label}{adjustment.includedInItems && ' · уже учтено в позициях'}</span>
             <span>{adjustment.amount === null ? 'Сверьте с фото' : money(adjustment.amount)}</span>
           </p>)}
         </details>}
+        {draft.length > 250 && <p className={app.errorBox} role="alert">За один раз можно добавить до 250 позиций. Уберите лишние строки.</p>}
+        {saveFailed && <div className={app.between}>
+          <p className={app.errorBox} role="alert">{error || 'Не удалось добавить позиции. Черновик сохранён.'}</p>
+          <RefreshButton label="Обновить чек" busy={busy} onClick={() => void onReload()} />
+        </div>}
       </>}
-    </div>
-    <footer className={s.footer}>
+    </main>
+    <footer className={app.bottom}>
       {step === 'photos' ? <>
-        <button className={s.primary} type="button" disabled={locked || !photos.length || !!working} onClick={() => void recognize()}>
-          {working || 'Распознать снимки'}
+        <button className={app.primary} type="button" disabled={locked || !photos.length || !!working} onClick={() => void recognize()}>
+          {working || (photos.length ? `Распознать · ${photos.length} фото` : 'Распознать')}
         </button>
         <span className={s.srOnly} role="status">{working}</span>
-      </> : <>
-        <div className={s.sum}><span>Сумма позиций</span><strong>{sumKnown ? money(draftSum) : 'Уточните цены'}</strong></div>
-        {recognition?.subtotal != null && <div className={s.sum}><span>Подытог на фото</span><span>{money(recognition.subtotal)}</span></div>}
-        <div className={s.sum}><span>Итого на фото</span><span>{recognition?.printedTotal == null ? 'Не найдено' : money(recognition.printedTotal)}</span></div>
-        {recognition?.qrTotal != null && <div className={s.sum}><span>Итого в фискальном QR</span><span>{money(recognition.qrTotal)}</span></div>}
-        {difference !== null && <p className={difference ? s.notice : s.matched} role="status">
-          {difference ? 'Разница с итогом — ' + money(Math.abs(difference)) + '.' : 'Суммы совпадают ✓'}
-        </p>}
-        {recognition?.conflictingTotals && <p className={s.notice}>Найдены разные итоги. Сверьте снимки и фискальный QR.</p>}
-        {warnings.map(warning => <p key={warning} className={s.notice}>{warning}</p>)}
-        {explainedDifference && <p className={s.notice}>Разница объясняется скидками, наценками или округлением из чека.</p>}
-        {canApplyAdjustment && <button className={s.link} type="button" disabled={Boolean(edit) || busy || locked}
-          onClick={() => {
-            setDraft(draftWithOverallAdjustment(draft, validItems, total!));
-            setChanged(true);
-            setAcceptDifference(false);
-          }}>Распределить разницу по позициям</button>}
-        {needsAcknowledgement && <label className={s.ack}><input type="checkbox" checked={acceptDifference}
-          onChange={e => setAcceptDifference(e.target.checked)} /> Я сверил позиции с фото</label>}
-        {draft.length > 250 && <p className={s.notice} role="alert">За один раз можно добавить до 250 позиций. Уберите лишние строки.</p>}
-        {saveFailed && <p className={s.notice} role="alert">{error || 'Не удалось добавить позиции. Черновик сохранён на этом экране.'}</p>}
-        {saveFailed && <button className={s.link} type="button" disabled={busy} onClick={() => void onReload()}>Обновить чек</button>}
-        <button className={s.primary} type="button" disabled={locked || busy || Boolean(edit) || !valid || (needsAcknowledgement && !acceptDifference)}
-          onClick={() => void save()}>{busy ? 'Сохраняем…' : `Добавить позиции · ${draft.length}`}</button>
-      </>}
+      </> : <button className={app.primary} type="button"
+        disabled={locked || busy || Boolean(edit) || !valid || (needsAcknowledgement && !acceptDifference)}
+        onClick={() => void save()}>{busy ? 'Сохраняем…' : `Добавить в чек · ${draft.length}`}</button>}
     </footer>
-  </dialog>;
+  </div>;
 }

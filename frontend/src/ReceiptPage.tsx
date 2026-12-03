@@ -1,139 +1,263 @@
-import { useState } from 'react';
-import { money, quantityLabel, type PersonId } from './receipt';
+import { useEffect, useState } from 'react';
+import { ArrowLeft, Camera, Check, Pencil, Plus, Trash2 } from 'lucide-react';
+import { money, quantityLabel, receiptPhrase, type Item, type PersonId } from './receipt';
 import { useReceipt } from './useReceipt';
 import { IssueInvite } from './Invitations';
+import { requestJson, type AdminDelivery, type ReceiptDeliveryStatus } from './api';
 import { AddItemForm } from './AddItemForm';
 import { ReceiptPhotoImport } from './ReceiptPhotoImport';
+import { ReceiptPhotos } from './ReceiptPhotos';
+import { ReceiptMeta, ReceiptStamp } from './ReceiptPaper';
+import { Actions, IconButton, RefreshButton, ScreenTitle } from './ui';
+import { NotificationPermissionNotice, useNotificationPermission } from './NotificationPermission';
 import s from './App.module.css';
 
+const deliveryLabels: Record<ReceiptDeliveryStatus['status'], string> = {
+  pending: 'Не отправлено · в очереди',
+  unavailable: 'Не отправлено · нет доступа к чату',
+  sent: 'Отправлено',
+  failed: 'Не отправлено · ошибка',
+  unlinked: 'Не отправлено · Telegram не привязан',
+  unknown: 'Статус отправки неизвестен',
+};
+
+function DeliveryStatus({ delivery }: { delivery: ReceiptDeliveryStatus }) {
+  return <small className={delivery.status === 'sent' ? s.done : undefined}>
+    {delivery.isSummary && 'Сводка · '}{deliveryLabels[delivery.status]}
+  </small>;
+}
+
+function useAdminDelivery(receiptId: string, enabled: boolean) {
+  const [delivery, setDelivery] = useState<AdminDelivery | null>(null);
+  const [deliveryError, setDeliveryError] = useState(false);
+  useEffect(() => {
+    if (!enabled) {
+      setDelivery(null);
+      setDeliveryError(false);
+      return;
+    }
+    const controller = new AbortController();
+    let timer: number | undefined;
+    async function load() {
+      try {
+        const next = await requestJson<AdminDelivery>(`/receipts/${encodeURIComponent(receiptId)}/admin/delivery`,
+          'GET', undefined, controller.signal);
+        if (controller.signal.aborted) return;
+        setDelivery(next);
+        setDeliveryError(false);
+        if (next.summary?.status === 'pending' || Object.values(next.participants).some(person => person.status === 'pending'))
+          timer = window.setTimeout(load, 6000);
+      } catch {
+        if (controller.signal.aborted) return;
+        setDelivery(null);
+        setDeliveryError(true);
+        timer = window.setTimeout(load, 6000);
+      }
+    }
+    void load();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [enabled, receiptId]);
+  return { delivery, deliveryError };
+}
+
 export function ReceiptPage({ receiptId }: { receiptId: string }) {
+  const { beforeAction } = useNotificationPermission();
   const { receipt, busy, error, live, perform } = useReceipt(receiptId);
+  const [screen, setScreen] = useState<'receipt' | 'photo' | 'item'>('receipt');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [tab, setTab] = useState<'people' | 'items' | 'photos'>('people');
   const [active, setActive] = useState<PersonId>('');
   const [adminMode, setAdminMode] = useState(false);
-  const [invitePerson, setInvitePerson] = useState('');
   const [self, setSelf] = useState('');
-  const [photoImport, setPhotoImport] = useState(false);
   const [imported, setImported] = useState(0);
+  const [tear, setTear] = useState(false);
+  const adminEnabled = Boolean(receipt?.canSelectForOthers && adminMode);
+  const showDelivery = adminEnabled && Boolean(receipt?.isCompleted) && tab === 'people' && screen === 'receipt';
+  const { delivery, deliveryError } = useAdminDelivery(receiptId, showDelivery);
+  const home = () => { window.location.hash = '/'; };
+  const refresh = <RefreshButton label="Обновить чек" busy={busy} onClick={() => void perform()} />;
 
-  // Пока снимка нет, не показываем выдуманные нулевые суммы вместо данных сервера.
-  if (!receipt) return <main className={s.page}><a href="#/">← Мои счета</a><h1>Поровну</h1>
-    <p role="status">{busy ? 'Загружаем чек…' : 'Чек ещё не загружен.'}</p>
-    {error && <p role="alert">{error}</p>}
-    <button disabled={busy} onClick={() => void perform()}>Повторить загрузку</button>
+  if (!receipt) return <main className={s.page}>
+    <ScreenTitle title="Чек" onBack={home} action={refresh} />
+    <p role={error ? 'alert' : 'status'}>{error || (busy ? 'Загружаем чек…' : 'Чек ещё не загружен.')}</p>
   </main>;
 
   const { items, assignments, result, participants } = receipt;
   const owner = receipt.isOwner;
-  const me = participants.find(p => p.id === receipt.myParticipantId);
+  const me = participants.find(person => person.id === receipt.myParticipantId);
   const editingLocked = receipt.isCompleted || Boolean(me?.finished);
-  const adminAvailable = receipt.canSelectForOthers && !receipt.isCompleted;
-  const admin = adminMode && adminAvailable;
-  const current = admin ? participants.find(p => p.id === active) ?? me ?? participants[0] : me;
-  const recipient = participants.find(p => p.id === invitePerson);
+  const admin = adminEnabled && !receipt.isCompleted;
+  const current = admin ? participants.find(person => person.id === active) ?? me ?? participants[0] : me;
+  const unclaimed = participants.filter(person => !person.joined && !person.finished);
   const selectionLocked = receipt.isCompleted || Boolean(current?.finished);
-  const confirmed = participants.filter(p => p.finished).length;
+  const confirmed = participants.filter(person => person.finished).length;
   const lastWithRemainder = current && !current.finished && confirmed === participants.length - 1 && result.unassigned > 0;
-  const mutate = perform;
-  function confirmSelection() {
+  const progress = result.total ? Math.round((result.total - result.unassigned) / result.total * 100) : 0;
+  const selectedCount = current ? items.filter(item => assignments[item.id]?.includes(current.id)).length : 0;
+
+  async function confirmSelection() {
     if (!current) return;
     const action = current.finished ? 'reopen' : 'finish';
     const prefix = admin ? '/admin/participants/' + encodeURIComponent(current.id) : '';
-    return mutate(prefix + '/' + action, 'POST');
+    const saved = await perform(prefix + '/' + action, 'POST');
+    if (saved && action === 'finish' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      setTear(true);
   }
-  async function addItem(name: string, amount: number, quantity: number, byPortion: boolean) {
-    return mutate('/items', 'POST', { name, amount, quantity, byPortion });
+
+  function edit(item?: Item) {
+    setEditingId(item?.id ?? null);
+    setScreen('item');
   }
-  async function editItem(id: string, name: string, amount: number, quantity: number, byPortion: boolean) {
-    const success = await mutate(`/items/${id}`, 'PUT', { name, amount, quantity, byPortion });
-    if (success) setEditingId(null);
+
+  async function saveItem(name: string, amount: number, quantity: number, byPortion: boolean) {
+    const success = await perform(editingId ? `/items/${editingId}` : '/items', editingId ? 'PUT' : 'POST',
+      { name, amount, quantity, byPortion });
+    if (success) setScreen('receipt');
     return success;
   }
-  async function deleteItem(id: string) {
-    if (await mutate(`/items/${id}`, 'DELETE')) {
-      if (editingId === id) setEditingId(null);
-    }
-  }
-  async function toggle(itemId: string, personId: PersonId, count?: number) {
+
+  function toggle(itemId: string, personId: PersonId, count?: number) {
     const selected = count === undefined ? !assignments[itemId]?.includes(personId) : count > 0;
-    await mutate(`/items/${itemId}/participants/${personId}`, 'PUT', { selected, count, adminMode: admin });
+    void perform(`/items/${itemId}/participants/${personId}`, 'PUT', { selected, count, adminMode: admin });
   }
-  return <main className={s.page}>
-    <header className={s.header}><a className={s.brand} href="#/"><span className={s.logo}>÷</span> поровну</a><span className={s.demo}>Мои счета</span></header>
-    <a className={s.backLink} href="#/">← Все счета</a><div className={s.intro}><span className={s.eyebrow}>Хороший вечер. Понятный счёт.</span><h1>{receipt.title}<span>Разделим?</span></h1><p>Выберите свои блюда. Общее разделим поровну<br className={s.desktopBreak} /> между теми, кто присоединился.</p></div>
-    <div className={s.serverStatus}>
-      <span role="status">{busy ? 'Сохраняем / загружаем…' : live
-        ? 'Обновляется в реальном времени' : 'Проверяем изменения каждые несколько секунд'}</span>
-      <button disabled={busy} onClick={() => void perform()}>Обновить чек</button>
-      {error && <p role="alert">{error}</p>}
-    </div>
-    <fieldset className={`${s.layout} ${s.receiptFields}`} disabled={busy} aria-label="Работа с чеком"><section className={s.receipt} aria-label="Позиции чека">
-      <div className={s.receiptHeader}><div><span className={s.eyebrow}>Ваш счёт</span><h2>За нашим столом</h2></div><span className={s.table}>Участников: {participants.length}</span></div>
-      {owner && !me && !editingLocked && <fieldset className={s.identity}><legend>Кто вы в этом счёте?</legend>
-        <select aria-label="Ваше имя" value={self} onChange={e => setSelf(e.target.value)}>
-          <option value="">Выберите своё имя</option>{participants.filter(p => !p.joined && !p.finished).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select><button className={s.addButton} disabled={!self} onClick={() => mutate('/me/' + self, 'PUT')}>Это я</button>
-        <small>Имя закрепится за вашим аккаунтом в этом счёте.</small></fieldset>}
-      {adminAvailable && <button className={s.adminToggle} aria-pressed={admin} onClick={() => setAdminMode(!admin)}>
-        {admin ? 'Выйти из режима администратора' : 'Режим администратора'}</button>}
-      {admin ? <fieldset className={s.switcher}><legend>Выбор за участника</legend>
-      <div>{participants.map(p => <button key={p.id} aria-pressed={current?.id === p.id} className={current?.id === p.id ? s.activePerson : s.person} onClick={() => setActive(p.id)}><span>{p.initial}</span>{p.name}</button>)}</div>
-      </fieldset> : me && <p>Вы выбираете за себя · {me.name}</p>}
-      {owner && !receipt.isCompleted && <details className={s.invitation}><summary>Пригласить участника</summary>
-        <select aria-label="Кого пригласить" value={invitePerson} onChange={e => setInvitePerson(e.target.value)}>
-          <option value="">Выберите участника</option>{participants.filter(p => !p.joined && !p.finished).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>{recipient && <IssueInvite key={recipient.id} person={recipient} receiptId={receiptId} />}</details>}
-      {owner && !editingLocked && <button type="button" className={s.photoImportEntry}
-        onClick={() => { setImported(0); setPhotoImport(true); }}>Добавить из фото</button>}
-      {imported > 0 && <p className={s.photoImportStatus} role="status">Добавлено позиций из фото: {imported}.</p>}
-      <div className={s.list}>{items.map((item, index) => {
-        const owners = assignments[item.id] ?? [];
-        const selected = current && owners.includes(current.id);
-        const taken = Object.values(item.counts ?? {}).reduce((sum, n) => sum + n, 0);
-        const mine = current ? item.counts?.[current.id] ?? 0 : 0;
-        const portionUnit = Number.isInteger(item.purchaseQuantity ?? item.quantity) ? 'шт.' : 'порц.';
-        return <article key={item.id} className={s.item}><div className={s.itemTop}><span className={s.number}>{String(index + 1).padStart(2, '0')}</span><div className={s.itemName}><h3>{item.name}</h3><p>{quantityLabel(item)} · {item.byPortion ? `свободно: ${item.quantity - taken}` : 'поровну'}</p></div><strong>{money(item.amount)}</strong></div>
-          <div className={s.itemBottom}><div className={s.ownerList}>{owners.length ? participants.filter(p => owners.includes(p.id)).map(p => <span key={p.id} className={s.owner}>{p.name}{item.byPortion && ` · ${item.counts?.[p.id]} ${portionUnit}`}</span>) : <span className={s.muted}>Пока никто не выбрал</span>}{!item.byPortion && owners.length > 1 && <span className={s.muted}>поровну</span>}</div>{current && item.byPortion && <div className={s.portionButtons}>
-            <button disabled={selectionLocked || mine === 0} aria-label={`Вернуть порцию: ${item.name}`} onClick={() => toggle(item.id, current.id, mine - 1)}>−</button>
-            <span aria-live="polite">{mine} {portionUnit}</span>
-            <button disabled={selectionLocked || taken >= item.quantity} aria-label={`Взять порцию: ${item.name}`} onClick={() => toggle(item.id, current.id, mine + 1)}>+</button>
-          </div>}{current && !item.byPortion && <button disabled={selectionLocked} className={selected ? s.selected : s.choose} aria-pressed={selected} aria-label={`${selected ? 'Убрать' : 'Выбрать'}: ${item.name}, ${item.detail}, ${current.name}`} onClick={() => toggle(item.id, current.id)}>{selected ? (admin ? 'Убрать выбор' : '✓ Моё') : (admin ? 'Выбрать' : '+ Это моё')}</button>}</div>
-          {owner && !editingLocked && <div className={s.itemActions}>
-            <button aria-label={`Редактировать: ${item.name}`} onClick={() => setEditingId(item.id)}>Редактировать</button>
-            <button className={s.deleteButton} aria-label={`Удалить: ${item.name}`} onClick={() => deleteItem(item.id)}>Удалить</button>
-          </div>}
-          {owner && !editingLocked && editingId === item.id && <AddItemForm key={item.id} initialItem={item} onAdd={(...values) => editItem(item.id, ...values)} onCancel={() => setEditingId(null)} />}
-        </article>;
-      })}</div>
-      {items.length === 0 && <div className={s.emptyState}><h3>В чеке пока пусто</h3><p>{owner ? 'Добавьте первое блюдо с помощью формы ниже.' : 'Владелец пока не добавил блюда.'}</p></div>}
-      {owner && !editingLocked && <AddItemForm onAdd={addItem} />}
-      <div className={s.receiptTotal}><span>Итого по чеку</span><strong>{money(result.total)}</strong></div><p className={s.receiptNote}>В общей строке стоимость делится поровну. В строке по порциям каждый оплачивает своё количество.</p>
-    </section>
-      <aside className={s.sidebar}><section className={s.summary} aria-label="Суммы участников"><span className={s.eyebrow}>Каждому — своё</span><h2>Счёт на компанию</h2><div className={s.progressLabel}><span>Распределено</span><strong>{result.total ? Math.round((result.total - result.unassigned) / result.total * 100) : 0}%</strong></div><progress max={result.total || 1} value={result.total - result.unassigned} aria-label="Распределённая сумма" />
-        <div className={s.balances} aria-live="polite">{participants.map(p => <div className={s.balance} key={p.id}><span className={s.avatar}>{p.initial}</span><span>{p.name}{p.finished && <small>Подтверждено ✓</small>}{p.id === current?.id && <small>вы выбираете</small>}</span><strong>{money(result.totals[p.id])}</strong></div>)}</div>
-        <div className={s.remaining}><span>Осталось разделить</span><strong>{money(result.unassigned)}</strong></div>
-        {receipt.isCompleted ? <p className={s.result} role="status"><strong>Счёт завершён ✓</strong></p> :
-          current && <button className={s.primary} disabled={busy || (!current.finished && items.length === 0) || Boolean(lastWithRemainder)}
-            onClick={confirmSelection}>
-            {admin ? (current.finished ? 'Изменить выбор' : 'Подтвердить') + ' · ' + current.name
-              : current.finished ? 'Изменить чек' : 'Я закончил'}
-          </button>}
-        {admin && <button className={s.primary} disabled={busy || items.length === 0 || result.unassigned > 0}
-          onClick={() => mutate('/admin/finish-all', 'POST')}>Завершить за всех</button>}
-        <p className={s.hint}>Подтвердили {confirmed} из {participants.length}. {receipt.isCompleted
-          ? 'Личные итоги переданы боту для отправки.'
-          : lastWithRemainder ? 'Для последнего подтверждения распределите остаток.'
-          : admin ? 'За кого вы подтвердите выбор, по тем участникам бот пришлёт расчёт вам.'
-          : me?.finished ? 'Пока счёт открыт, вы можете вернуться к выбору.'
-          : 'Когда все подтвердят выбор и распределят всю сумму, бот отправит личные итоги.'}</p>
-      </section>{owner && admin && !editingLocked && <button className={s.reset} onClick={() => void mutate('/reset', 'POST')}>Сбросить общий выбор</button>}</aside></fieldset>
-    <footer className={s.footer}>У каждого счёта — свои позиции и участники</footer>
-    {photoImport && <ReceiptPhotoImport receiptId={receiptId} title={receipt.title} locked={!owner || editingLocked} busy={busy} error={error}
-      onSave={(importId, items) => mutate('/items/import', 'POST', { importId, items })}
-      onReload={perform} onClose={count => { setPhotoImport(false); if (count) setImported(count); }} />}
-  </main>;
+
+  if (screen === 'photo') return <ReceiptPhotoImport receiptId={receiptId} title={receipt.title} locked={!owner || editingLocked}
+    busy={busy} error={error}
+    onSave={(importId, items, photos) => perform('/items/import-with-photos', 'POST', { importId, items }, photos)}
+    onReload={perform} onClose={count => { setImported(count ?? 0); setScreen('receipt'); }} />;
+
+  if (screen === 'item') {
+    const item = items.find(row => row.id === editingId);
+    return <AddItemForm key={editingId ?? 'new'} initialItem={item} busy={busy}
+      locked={editingLocked || !owner || Boolean(editingId && !item)} error={error}
+      onAdd={saveItem} onCancel={() => setScreen('receipt')} />;
+  }
+
+  return <div className={s.screen}>
+    <main className={s.page}>
+      <nav className={s.between} aria-label="Навигация по чеку">
+        <button type="button" className={s.link} onClick={home}><ArrowLeft /> Назад</button>
+        {refresh}
+      </nav>
+      {error && <p className={s.errorBox} role="alert">{error}</p>}
+      <section className={`${s.paper} ${s.summary}`} aria-label="Общая сумма">
+        <ReceiptMeta id={receipt.id} createdAt={receipt.createdAt} />
+        <h1>{receipt.title}</h1>
+        <small>Участников: {participants.length} · Позиций: {items.length}</small>
+        <div className={s.paperTotal}>
+          <div className={s.stack}><small className={s.paperLabel}>Итого по чеку</small>
+            <strong className={s.bigMoney}>{money(result.total)}</strong></div>
+          <ReceiptStamp key={receipt.instanceId} paid={receipt.isPaid} />
+        </div>
+        <progress className={s.progress} max={result.total || 1} value={result.total - result.unassigned} aria-label="Распределённая сумма" />
+        <div className={s.between}><small role="status">{live ? 'В сети' : 'Автообновление'}</small>
+          <small>Распределено <strong className={s.money}>{progress}%</strong></small></div>
+        <p className={s.receiptPhrase}>{receiptPhrase(receipt.id)}</p>
+      </section>
+      <NotificationPermissionNotice />
+      {owner && !me && !editingLocked && unclaimed.length > 0 && <div className={s.fields}>
+        <label>Кто вы в этом счёте?
+          <select value={self} onChange={event => setSelf(event.target.value)}>
+            <option value="">Выберите своё имя</option>
+            {unclaimed.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+          </select>
+        </label>
+        <button className={s.secondary} disabled={busy || !unclaimed.some(person => person.id === self)}
+          onClick={async () => { if (await beforeAction()) await perform('/me/' + self, 'PUT'); }}>Это я</button>
+      </div>}
+      {admin && participants.length > 0 && <label>Выбор за участника
+        <select value={current?.id ?? ''} onChange={event => setActive(event.target.value)}>
+          {participants.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+        </select>
+      </label>}
+      <div className={s.tabs} aria-label="Разделы чека">
+        <button type="button" aria-pressed={tab === 'people'} onClick={() => setTab('people')}>Участники <span aria-hidden="true">{participants.length}</span></button>
+        <button type="button" aria-pressed={tab === 'items'} onClick={() => setTab('items')}>Позиции <span aria-hidden="true">{items.length}</span></button>
+        <button type="button" aria-pressed={tab === 'photos'} onClick={() => setTab('photos')}>Фото чеков</button>
+      </div>
+      <section className={s.stack} aria-label="Позиции" hidden={tab !== 'items'}>
+        {owner && !editingLocked && <div className={s.entryActions}>
+          <button type="button" className={s.secondary} disabled={busy} onClick={() => setScreen('photo')}><Camera /> Из фото</button>
+          <button type="button" className={s.secondary} disabled={busy} onClick={() => edit()}><Plus /> Вручную</button>
+        </div>}
+        {imported > 0 && <p role="status">Добавлено позиций из фото: {imported}.</p>}
+        {items.length ? <div className={`${s.paper} ${s.perforatedList}`}>
+          <div className={s.paperMeta} aria-hidden="true"><span>Позиция</span><span>Сумма</span></div>
+          {items.map(item => {
+          const owners = assignments[item.id] ?? [];
+          const selected = Boolean(current && owners.includes(current.id));
+          const taken = Object.values(item.counts ?? {}).reduce((sum, count) => sum + count, 0);
+          const mine = current ? item.counts?.[current.id] ?? 0 : 0;
+          const portionUnit = Number.isInteger(item.purchaseQuantity ?? item.quantity) ? 'шт.' : 'порц.';
+          return <article className={s.line} key={item.id}>
+            <div className={s.itemRow}>
+              {current && !item.byPortion && <IconButton label={`${selected ? 'Убрать' : 'Выбрать'}: ${item.name}`}
+                aria-pressed={selected} disabled={busy || selectionLocked} onClick={() => toggle(item.id, current.id)}>
+                <span className={s.selectCheck}>{selected && <Check />}</span>
+              </IconButton>}
+              <div className={`${s.stack} ${s.grow}`}><strong className={s.itemTitle}>{item.name}</strong>
+                <small>{quantityLabel(item)} · {item.byPortion ? 'по порциям' : 'поровну'}</small></div>
+              <strong className={s.money}>{money(item.amount)}</strong>
+              {owner && !editingLocked && <Actions label={`Действия позиции «${item.name}»`}>{close => <>
+                <button type="button" disabled={busy} onClick={() => { close(); edit(item); }}><Pencil /> Изменить</button>
+                <button type="button" className={s.danger} disabled={busy} onClick={() => {
+                  close(); void perform(`/items/${item.id}`, 'DELETE');
+                }}><Trash2 /> Удалить</button>
+              </>}</Actions>}
+            </div>
+            {!!owners.length && <div className={s.ownerList}>{participants.filter(person => owners.includes(person.id)).map(person =>
+              <span key={person.id} className={s.tag}>{person.name}{item.byPortion && ` · ${item.counts?.[person.id]} ${portionUnit}`}</span>)}</div>}
+            {current && item.byPortion && <div className={s.between}>
+              <small>Свободно: {item.quantity - taken}</small>
+              <div className={s.stepper}>
+                <button disabled={busy || selectionLocked || mine === 0} aria-label={`Вернуть порцию: ${item.name}`}
+                  onClick={() => toggle(item.id, current.id, mine - 1)}>−</button>
+                <strong aria-live="polite">{mine} {portionUnit}</strong>
+                <button disabled={busy || selectionLocked || taken >= item.quantity} aria-label={`Взять порцию: ${item.name}`}
+                  onClick={() => toggle(item.id, current.id, mine + 1)}>+</button>
+              </div>
+            </div>}
+          </article>;
+        })}</div> : <p className={s.empty}>{owner ? 'Добавьте первую позицию' : 'Владелец пока не добавил позиции'}</p>}
+      </section>
+      {tab === 'photos' && <ReceiptPhotos receipt={receipt} />}
+      <section className={s.stack} aria-label="Участники" hidden={tab !== 'people'}>
+        {receipt.canSelectForOthers && <button className={s.secondary} type="button" aria-pressed={adminEnabled} onClick={() => setAdminMode(!adminMode)}>
+          {adminEnabled ? 'Выйти из режима администратора' : 'Режим администратора'}</button>}
+        {showDelivery && <small role="status">{deliveryError ? 'Не удалось загрузить статусы отправки.' :
+          delivery ? 'Автоматическая отправка в Telegram' : 'Проверяем отправку в Telegram…'}</small>}
+        {participants.length > 0 ? <div className={`${s.paper} ${s.perforatedList}`}>{participants.map(person => <div className={`${s.line} ${s.row}`} key={person.id}>
+          <span className={s.avatar}>{person.initial}</span>
+          <div className={`${s.stack} ${s.grow}`}><strong>{person.name}{person.id === me?.id && ' · вы'}</strong>
+            <small>{person.finished ? 'Подтверждено' : person.joined ? 'Выбирает позиции' : 'Место свободно'}</small>
+            {showDelivery && delivery?.participants[person.id] && <DeliveryStatus delivery={delivery.participants[person.id]} />}</div>
+          <strong className={s.money}>{money(result.totals[person.id] ?? 0)}</strong>
+        </div>)}</div> : <p className={s.empty}>В чеке пока нет участников.</p>}
+        {showDelivery && delivery?.summary && <DeliveryStatus delivery={delivery.summary} />}
+        <div className={s.between}><small>Осталось разделить</small><strong>{money(result.unassigned)}</strong></div>
+        {owner && !receipt.isCompleted && <IssueInvite receiptId={receiptId} />}
+        {admin && participants.length > 0 && <>
+          <button className={s.secondary} disabled={busy || !items.length || result.unassigned > 0}
+            onClick={() => void perform('/admin/finish-all', 'POST')}>Завершить за всех</button>
+          <small>Если вы завершите счёт, бот пришлёт вам полный чек. Подключённые участники получат свои итоги.</small>
+          {owner && !editingLocked && <button className={s.link} disabled={busy} onClick={() => void perform('/reset', 'POST')}>Сбросить общий выбор</button>}
+        </>}
+      </section>
+    </main>
+    {(current || receipt.isCompleted) && <footer className={`${s.bottom} ${s.personalFooter}`}>
+      <div className={tear ? `${s.personalContent} ${s.tear}` : s.personalContent}
+        onAnimationEnd={() => setTear(false)}>
+      {current && <div className={s.between}>
+        <div className={s.stack}><small className={s.paperLabel}>{admin ? current.name : 'Ваша доля'}</small>
+          <strong className={s.bigMoney}>{money(result.totals[current.id] ?? 0)}</strong></div>
+        <div className={s.personalSelection}><small>Выбрано позиций: {selectedCount}</small>
+          {current.finished && <small className={s.done}>Подтверждено</small>}</div>
+      </div>}
+      {receipt.isCompleted ? <small role="status" className={s.completionNote}>Распределение завершено. Банковские переводы не проверяются.</small> : current &&
+        <button className={s.primary} disabled={busy || (!current.finished && !items.length) || Boolean(lastWithRemainder)}
+          onClick={confirmSelection}>{current.finished ? 'Изменить выбор' : 'Подтвердить выбор'}</button>}
+      {lastWithRemainder && <small>Распределите остаток, чтобы подтвердить выбор.</small>}
+      </div>
+    </footer>}
+  </div>;
 }
-
-
-
-

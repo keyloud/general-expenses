@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Plus, Trash2, Wallet } from 'lucide-react';
 import { ApiError, deleteReceipt, requestJson, type Receipt, type ReceiptSummary } from './api';
 import { PasteInvite } from './Invitations';
+import { BankSelect } from './BankSelect';
+import { formatPaymentPhone, normalizePaymentPhone } from './paymentPhone';
+import { Actions, IconButton, RefreshButton, ScreenTitle } from './ui';
 import { money } from './receipt';
+import { ReceiptMeta, ReceiptStamp } from './ReceiptPaper';
+import { useNotificationPermission } from './NotificationPermission';
 import s from './App.module.css';
 
 export function ReceiptsPage() {
@@ -9,46 +15,49 @@ export function ReceiptsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [creating, setCreating] = useState(false);
   const [selected, setSelected] = useState<ReceiptSummary | null>(null);
   const [notice, setNotice] = useState('');
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true); setError('');
+    setLoading(true);
+    setError('');
     requestJson<ReceiptSummary[]>('/receipts', 'GET', undefined, controller.signal)
       .then(data => { if (!controller.signal.aborted) setReceipts(data); })
-      .catch(() => { if (!controller.signal.aborted) setError('Не удалось загрузить счета. Проверьте связь и попробуйте ещё раз.'); })
+      .catch(() => { if (!controller.signal.aborted) setError('Не удалось загрузить счета.'); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    // Ушли на другой экран — поздний ответ уже не должен менять список.
     return () => controller.abort();
   }, [refresh]);
+  const reload = () => setRefresh(n => n + 1);
   return <main className={s.page}>
-    <header className={s.header}><a className={s.brand} href="#/"><span className={s.logo}>÷</span> поровну</a><span className={s.demo}>Расходы с друзьями</span></header>
-    <div className={s.listIntro}><div><span className={s.eyebrow}>Каждой компании — свой счёт</span><h1>Мои счета</h1><p>Ужин, кофе или обед с коллегами.<br/>Сохраняйте отдельно, делите вместе.</p></div>
-      {!creating && <button className={s.addButton} onClick={() => setCreating(true)}>+ Создать счёт</button>}
-    </div>
-    <PasteInvite />
-    {creating && <CreateReceiptForm onCancel={() => setCreating(false)} />}
-    <div className={s.listToolbar}><span>{loading ? 'Загружаем счета…' : `Всего счетов: ${receipts.length}`}</span><button disabled={loading} onClick={() => setRefresh(n => n + 1)}>Обновить список</button></div>
-    {error && <div className={s.errorBox} role="alert">{error}<button onClick={() => setRefresh(n => n + 1)}>Повторить загрузку</button></div>}
-    {!loading && !error && receipts.length === 0 && <div className={s.emptyState}><h2>Первый счёт — начало истории</h2><p>Нажмите «Создать счёт», укажите название и участников.</p></div>}
+    <ScreenTitle title="Мои счета" action={<RefreshButton label="Обновить список" busy={loading} onClick={reload} />} />
+    <a className={s.primary} href="#/new"><Plus /> Создать счёт</a>
+    {loading && !receipts.length && <p role="status">Загружаем счета…</p>}
+    {error && <div className={s.errorBox} role="alert">{error} <button className={s.link} onClick={reload}>Повторить</button></div>}
+    {!loading && !error && !receipts.length && <p className={s.empty}>У вас пока нет счетов</p>}
     {notice && <p role="status">{notice}</p>}
-    <div className={s.receiptGrid}>{receipts.map(receipt => <article key={receipt.id} className={s.receiptCard}>
-      <div className={s.cardTop}><span className={s.eyebrow}>{receipt.itemCount ? 'Совместный счёт' : 'Готов к первым позициям'}</span><span aria-hidden="true">↗</span></div>
-      <h2><a className={s.receiptLink} href={`#/receipts/${encodeURIComponent(receipt.id)}`}>{receipt.title}</a></h2>
-      <p>Участников: {receipt.participantCount} · Позиций: {receipt.itemCount}</p>
-      <div className={s.cardBottom}><time dateTime={receipt.createdAt}>{new Date(receipt.createdAt).toLocaleDateString('ru-RU', {day:'numeric',month:'long',year:'numeric'})}</time><strong>{money(receipt.total)}</strong></div>
-      {receipt.canDelete && <button className={s.removeReceipt} disabled={loading} aria-label={`Удалить счёт «${receipt.title}»`}
-        onClick={() => { setNotice(''); setSelected(receipt); }}>Удалить счёт</button>}
-    </article>)}</div>
+    {!!receipts.length && <div className={s.ticketList}>{receipts.map(receipt =>
+      <article key={receipt.instanceId} className={`${s.paper} ${s.ticket}`} data-actions={receipt.canDelete}>
+        <a className={s.receiptLink} href={`#/receipts/${encodeURIComponent(receipt.id)}`}>
+          <ReceiptMeta id={receipt.id} createdAt={receipt.createdAt} />
+          <div className={s.ticketTitle}><h2>{receipt.title}</h2><small>Участников: {receipt.participantCount}</small></div>
+          <div className={s.paperTotal}><strong className={s.money}>{money(receipt.total)}</strong>
+            <ReceiptStamp paid={receipt.isPaid} /></div>
+        </a>
+        {receipt.canDelete && <div className={s.ticketActions}>
+          <Actions label={`Действия счёта «${receipt.title}»`}>{close =>
+            <button type="button" disabled={loading} className={s.danger} onClick={() => {
+              close(); setNotice(''); setSelected(receipt);
+            }}><Trash2 /> Удалить счёт</button>}</Actions>
+        </div>}
+      </article>)}</div>}
+    <PasteInvite />
     {selected && <DeleteReceiptDialog receipt={selected} onCancel={() => setSelected(null)}
       onDeleted={() => {
         setReceipts(rows => rows.filter(r => r.id !== selected.id));
         setNotice(`Счёт «${selected.title}» удалён.`);
         setSelected(null);
       }}
-      onRefresh={message => { setSelected(null); setNotice(message); setRefresh(n => n + 1); }} />}
-
+      onRefresh={message => { setSelected(null); setNotice(message); reload(); }} />}
   </main>;
 }
 
@@ -87,51 +96,83 @@ function DeleteReceiptDialog({ receipt, onCancel, onDeleted, onRefresh }: {
   </dialog>;
 }
 
-function CreateReceiptForm({ onCancel }: { onCancel: () => void }) {
+
+export function CreateReceiptPage({ profileName }: { profileName: string }) {
+  const { beforeAction } = useNotificationPermission();
   const [title, setTitle] = useState('');
-  const [paymentPhone, setPaymentPhone] = useState('');
-  const [paymentBank, setPaymentBank] = useState('');
-  const [paymentUrl, setPaymentUrl] = useState('');
-  const [names, setNames] = useState('');
+  const [ownerName, setOwnerName] = useState(() => profileName.trim().slice(0, 100));
+  const [payment, setPayment] = useState(false);
+  const [phone, setPhone] = useState('');
+  const [bank, setBank] = useState('');
+  const [url, setUrl] = useState('');
+  const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const phoneInput = useRef<HTMLInputElement>(null);
   const sending = useRef(false);
-  // Один ID на попытку создания. Повтор после потери ответа не создаёт дубликат.
   const [requestId] = useState(() => crypto.randomUUID());
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  const normalized = normalizePaymentPhone(phone);
+  const invalidPhone = payment && !normalized;
+  const back = () => { if (!sending.current) window.location.hash = '/'; };
+
+  async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (sending.current) return;
-    const participants = names.split(/\r?\n/).map(name => name.trim()).filter(Boolean);
-    if (!title.trim() || participants.length < 1 || participants.length > 12 || participants.some(n => n.length > 100)
-      || new Set(participants.map(n => n.toLowerCase())).size !== participants.length) {
-      setError('Укажите название и от 1 до 12 разных имён участников, каждое не длиннее 100 символов.'); return;
+    if (invalidPhone) {
+      setTouched(true);
+      phoneInput.current?.focus();
+      return;
     }
-    sending.current = true; setBusy(true); setError('');
+    if (!title.trim() || !ownerName.trim()) {
+      setError('Укажите название счёта и ваше имя.');
+      return;
+    }
+    sending.current = true;
+    setBusy(true);
+    setError('');
     try {
-      const receipt = await requestJson<Receipt>('/receipts', 'POST', { requestId, title: title.trim(), participants,
-        paymentPhone: paymentPhone.trim() || null, paymentBank: paymentBank.trim() || null, paymentUrl: paymentUrl.trim() || null });
-      window.location.hash = `/receipts/${receipt.id}`;
+      if (!await beforeAction()) return;
+      const receipt = await requestJson<Receipt>('/receipts', 'POST', {
+        requestId, title: title.trim(), ownerName,
+        paymentPhone: payment ? normalized : null,
+        paymentBank: payment ? bank.trim() || null : null,
+        paymentUrl: payment ? url.trim() || null : null,
+      });
+      window.location.replace('#/receipts/' + encodeURIComponent(receipt.id));
     } catch (cause) {
-      setError(cause instanceof ApiError ? cause.message : 'Нет связи с сервером. Данные формы сохранены — можно повторить попытку.');
+      setError(cause instanceof ApiError ? cause.message : 'Нет связи с сервером. Повторите попытку.');
     } finally { sending.current = false; setBusy(false); }
   }
-  return <form className={s.createReceipt} onSubmit={submit} aria-labelledby="create-title">
-    <fieldset disabled={busy} className={s.receiptFields}>
-      <span className={s.eyebrow}>Новая история</span><h2 id="create-title">Создать счёт</h2>
-      <div className={s.createFields}>
-        <div><label htmlFor="receipt-title">Название счёта</label><input autoFocus id="receipt-title" value={title} maxLength={100} required placeholder="Например, ужин в пятницу" onChange={e => setTitle(e.target.value)} /><p>Название поможет найти счёт в списке.</p></div>
-        <div><label htmlFor="receipt-people">Участники — каждый с новой строки</label><textarea id="receipt-people" value={names} required rows={4} maxLength={1300} placeholder={'Аня\nБорис\nВика'} onChange={e => setNames(e.target.value)} /><p>От 1 до 12 человек. Добавьте и себя.</p></div>
-      </div>
-      {error && <p className={s.error} role="alert">{error}</p>}
-      <details>
-        <summary>Реквизиты для перевода (по желанию)</summary>
-        <div className={s.createFields}>
-          <div><label htmlFor="payment-phone">Телефон получателя</label><input id="payment-phone" type="tel" maxLength={32} value={paymentPhone} onChange={e => setPaymentPhone(e.target.value)} /></div>
-          <div><label htmlFor="payment-bank">Банк</label><input id="payment-bank" maxLength={100} value={paymentBank} onChange={e => setPaymentBank(e.target.value)} /></div>
-          <div><label htmlFor="payment-url">Ссылка банка для перевода</label><input id="payment-url" type="url" pattern="https://.+" maxLength={512} value={paymentUrl} onChange={e => setPaymentUrl(e.target.value)} /></div>
-        </div>
-      </details>
-      <button type="submit" className={s.addButton}>{busy ? 'Создаём…' : 'Создать и открыть'}</button><button type="button" className={s.cancelEdit} onClick={onCancel}>Отмена</button>
-    </fieldset>
+  return <form className={s.screen} onSubmit={create}>
+    <main className={`${s.page} ${s.newReceiptPage}`}>
+      <ScreenTitle title="Новый счёт" onBack={back} />
+      <fieldset disabled={busy} className={`${s.paper} ${s.fields} ${s.newReceiptCard}`}>
+        <label>Название счёта<input value={title} maxLength={100} required placeholder="Например, ужин с друзьями"
+          onChange={event => setTitle(event.target.value)} /></label>
+        <label>Ваше имя<input value={ownerName} maxLength={100} required aria-describedby="owner-name-help"
+          onChange={event => setOwnerName(event.target.value)} /></label>
+        <small id="owner-name-help">Под этим именем вас увидят другие участники</small>
+      </fieldset>
+      <fieldset disabled={busy} className={`${s.paper} ${s.fields} ${s.newReceiptCard}`}>
+        <label className={`${s.row} ${s.paymentToggle}`} data-expanded={payment}><Wallet aria-hidden="true" /><span className={s.grow}>Реквизиты для перевода</span>
+          <input type="checkbox" checked={payment} onChange={event => setPayment(event.target.checked)} /></label>
+        {payment && <>
+          <label htmlFor="payment-phone">Мобильный телефон</label>
+          <input ref={phoneInput} id="payment-phone" type="tel" inputMode="tel" autoComplete="tel"
+            maxLength={32} placeholder="+7 (999) 123-45-67" value={phone}
+            aria-invalid={touched && invalidPhone} aria-describedby={touched && invalidPhone ? 'phone-error' : undefined}
+            onChange={event => setPhone(event.target.value)} onBlur={() => {
+              setTouched(true);
+              if (normalized) setPhone(formatPaymentPhone(normalized));
+            }} />
+          {touched && invalidPhone && <p id="phone-error" className={s.error}>Введите российский мобильный номер.</p>}
+          <BankSelect value={bank} onChange={setBank} />
+          <label>Ссылка для перевода · необязательно<input type="url" pattern="https://.+" maxLength={512}
+            placeholder="https://…" value={url} onChange={event => setUrl(event.target.value)} /></label>
+        </>}
+      </fieldset>
+      {error && <p className={s.errorBox} role="alert">{error}</p>}
+    </main>
+    <footer className={`${s.bottom} ${s.newReceiptFooter}`}><button className={s.primary} disabled={busy} type="submit">{busy ? 'Создаём…' : 'Создать счёт'}</button></footer>
   </form>;
 }
