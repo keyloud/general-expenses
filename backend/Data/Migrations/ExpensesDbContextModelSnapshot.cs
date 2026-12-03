@@ -134,6 +134,9 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<bool>("JoinedBySharedLink")
+                        .HasColumnType("boolean");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(100)
@@ -156,6 +159,25 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .IsUnique();
 
                     b.ToTable("participants", (string)null);
+                });
+
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptDelivery", b =>
+                {
+                    b.Property<string>("ReceiptId")
+                        .HasColumnType("text");
+
+                    b.Property<long>("ChatId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Failed")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Pending")
+                        .HasColumnType("integer");
+
+                    b.HasKey("ReceiptId", "ChatId");
+
+                    b.ToTable("receipt_deliveries", (string)null);
                 });
 
             modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptEntity", b =>
@@ -190,6 +212,10 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("bigint");
 
+                    b.Property<string>("SharedInviteToken")
+                        .HasMaxLength(48)
+                        .HasColumnType("character varying(48)");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .ValueGeneratedOnAdd()
@@ -202,6 +228,9 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.HasIndex("CreatedAt");
 
                     b.HasIndex("OwnerUserId");
+
+                    b.HasIndex("SharedInviteToken")
+                        .IsUnique();
 
                     b.ToTable("receipts", (string)null);
                 });
@@ -264,6 +293,39 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.ToTable("receipt_messages", (string)null);
                 });
 
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptPhotoEntity", b =>
+                {
+                    b.Property<string>("ReceiptId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Id")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)");
+
+                    b.Property<byte[]>("Data")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<long>("Position")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("ReceiptId", "Id");
+
+                    b.HasIndex("ReceiptId", "Position");
+
+                    b.ToTable("receipt_photos", (string)null);
+                });
+
             modelBuilder.Entity("GeneralExpenses.Api.Data.UserEntity", b =>
                 {
                     b.Property<long>("Id")
@@ -278,6 +340,17 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<int>("WriteAccess")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
+                    b.Property<DateTimeOffset?>("WriteAccessChangedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("WriteAccessObservedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.HasKey("Id");
 
                     b.ToTable("users", (string)null);
@@ -286,7 +359,8 @@ namespace GeneralExpenses.Api.Data.Migrations
                         new
                         {
                             Id = -1L,
-                            Name = "Локальный разработчик"
+                            Name = "Локальный разработчик",
+                            WriteAccess = 0
                         });
                 });
 
@@ -328,6 +402,15 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .OnDelete(DeleteBehavior.Restrict);
                 });
 
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptDelivery", b =>
+                {
+                    b.HasOne("GeneralExpenses.Api.Data.ReceiptEntity", null)
+                        .WithMany()
+                        .HasForeignKey("ReceiptId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptEntity", b =>
                 {
                     b.HasOne("GeneralExpenses.Api.Data.UserEntity", null)
@@ -347,6 +430,15 @@ namespace GeneralExpenses.Api.Data.Migrations
                 });
 
             modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptMessage", b =>
+                {
+                    b.HasOne("GeneralExpenses.Api.Data.ReceiptEntity", null)
+                        .WithMany()
+                        .HasForeignKey("ReceiptId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("GeneralExpenses.Api.Data.ReceiptPhotoEntity", b =>
                 {
                     b.HasOne("GeneralExpenses.Api.Data.ReceiptEntity", null)
                         .WithMany()

@@ -161,7 +161,7 @@ public sealed partial class PostgresTests
         Assert.Equal(copies[0].Id, copies[1].Id);
         var invalid = new[] {
             new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = " ", Participants = ["Аня"] },
-            new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Ужин", Participants = [] },
+            new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Ужин", Participants = [" "] },
             new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Ужин", Participants = ["Аня", " аня "] },
             new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Ужин", Participants = [new string('x', 101)] }
         };

@@ -17,19 +17,35 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
     [HttpGet("me")]
     public async Task<IActionResult> Me(CancellationToken ct)
     {
-        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == current.Id, ct);
-        return user is null ? Unauthorized() : Ok(new { id = user.Id.ToString(), user.Name, user.Username, isLocal = user.Id == -1 });
+        return await Account(current.Id, null, ct);
     }
 
     [AllowAnonymous, HttpPost("telegram")]
     public async Task<IActionResult> Telegram(TelegramLogin request, CancellationToken ct)
     {
-        var user = TelegramInitData.Validate(request.InitData!, configuration["Telegram:BotToken"] ?? "", DateTimeOffset.UtcNow);
-        if (user is null) return Problem(statusCode: 401, title: "Не удалось подтвердить вход. Закройте приложение и откройте его заново в Telegram.");
-        await TelegramUsers.SaveAsync(db, user, ct);
-        await SignIn(user.Id);
-        return Ok(new { id = user.Id.ToString(), user.Name, user.Username, isLocal = false });
+        var launch = ValidateLaunch(request);
+        if (launch is null) return Problem(statusCode: 401, title: "Не удалось подтвердить вход. Закройте приложение и откройте его заново в Telegram.");
+        await TelegramUsers.SaveAsync(db, launch.User, ct);
+        await ObserveLaunch(launch, ct);
+        await SignIn(launch.User.Id);
+        return await Account(launch.User.Id, launch.StartParam, ct);
     }
+
+    [HttpPost("telegram-context")]
+    public async Task<IActionResult> TelegramContext(TelegramLogin request, CancellationToken ct)
+    {
+        var launch = ValidateLaunch(request);
+        if (launch is null || launch.User.Id != current.Id) return Unauthorized();
+        await ObserveLaunch(launch, ct);
+        return await Account(launch.User.Id, launch.StartParam, ct);
+    }
+
+    private TelegramLaunch? ValidateLaunch(TelegramLogin request) =>
+        TelegramInitData.ValidateLaunch(request.InitData!, configuration["Telegram:BotToken"] ?? "", DateTimeOffset.UtcNow);
+
+    private Task ObserveLaunch(TelegramLaunch launch, CancellationToken ct) => launch.AllowsWrite
+        ? TelegramUsers.ObserveWriteAccessAsync(db, launch.User.Id, TelegramWriteAccess.Allowed, launch.IssuedAt, ct)
+        : Task.CompletedTask;
 
     [AllowAnonymous, HttpPost("local")]
     public async Task<IActionResult> Local(LocalLogin request, CancellationToken ct)
@@ -41,13 +57,17 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
                 SHA256.HashData(Encoding.UTF8.GetBytes(request.Key!))))
             return Problem(statusCode: 401, title: "Неверный ключ локального входа.");
         await SignIn(-1);
-        return await MeForLocal(ct);
+        return await Account(-1, null, ct);
     }
 
-    private async Task<IActionResult> MeForLocal(CancellationToken ct)
+    private async Task<IActionResult> Account(long userId, string? startParam, CancellationToken ct)
     {
-        var user = await db.Users.AsNoTracking().SingleAsync(x => x.Id == -1, ct);
-        return Ok(new { id = "-1", user.Name, user.Username, isLocal = true });
+        var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, ct);
+        return user is null ? Unauthorized() : Ok(new
+        {
+            id = user.Id.ToString(), user.Name, user.Username, isLocal = user.Id == -1,
+            writeAccess = user.WriteAccess.ToString().ToLowerInvariant(), startParam
+        });
     }
 
     [HttpPost("logout")]

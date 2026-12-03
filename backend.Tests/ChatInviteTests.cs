@@ -12,6 +12,249 @@ using Xunit;
 public sealed partial class PostgresTests
 {
     [PostgresFact]
+    public async Task CreatingOwnedReceiptBindsFirstParticipantAndKeepsOneTokenAcrossRetries()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new GeneralExpenses.Api.Data.UserEntity { Id = 101, Name = "Виталий" },
+            new GeneralExpenses.Api.Data.UserEntity { Id = 202, Name = "Гость", Username = "guest" });
+        await db.SaveChangesAsync();
+        var request = new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Ужин" };
+        var created = await Task.WhenAll(database.Run(s => s.CreateOwnedAsync(request), 101),
+            database.Run(s => s.CreateOwnedAsync(request), 101));
+        Assert.Equal(created[0].Id, created[1].Id);
+        var receipt = created[0];
+        var owner = Assert.Single(receipt.Participants);
+        Assert.Equal("Виталий", owner.Name);
+        Assert.Equal(owner.Id, receipt.MyParticipantId);
+        Assert.True(owner.Joined);
+
+        var invitations = new InvitationStore(db, new TestUser(101));
+        var savedToken = await db.Receipts.Where(r => r.Id == receipt.Id).Select(r => r.SharedInviteToken).SingleAsync();
+        Assert.Matches("^[A-Za-z0-9_-]{32}$", savedToken!);
+        Assert.Equal(receipt.Id, (await invitations.PreviewShared(savedToken!, default)).JoinedReceiptId);
+        Assert.Equal(savedToken, (await invitations.IssueShared(receipt.Id, default)).Token);
+        var guest = new InvitationStore(db, new TestUser(202));
+        Assert.Equal("Виталий", (await guest.PreviewShared(savedToken!, default)).OwnerName);
+        await guest.AcceptShared(new(savedToken!, ""), default);
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            guest.RotateShared(receipt.Id, savedToken!, default))).Status);
+        var updated = await invitations.RotateShared(receipt.Id, savedToken!, default);
+        Assert.NotEqual(savedToken, updated.Token);
+        Assert.Equal(updated, await invitations.RotateShared(receipt.Id, savedToken!, default));
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            guest.PreviewShared(savedToken!, default))).Status);
+        Assert.Equal(receipt.Id, (await guest.PreviewShared(updated.Token, default)).JoinedReceiptId);
+        Assert.Equal(2, (await database.Run(s => s.CreateOwnedAsync(request), 101)).Participants.Length);
+    }
+
+    [PostgresFact]
+    public async Task SharedNameCheckNormalizesUnicodeAndSpacesAndRejectsControls()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.Add(new GeneralExpenses.Api.Data.UserEntity { Id = 101, Name = "Йван Петров" });
+        await db.SaveChangesAsync();
+        var receipt = await new ReceiptStore(db, new TestUser(-1)).CreateOwnedAsync(new()
+            { RequestId = Guid.NewGuid(), Title = "Обед", OwnerName = "  Йван   Петров  " });
+        Assert.Equal("Йван Петров", Assert.Single(receipt.Participants).Name);
+        var code = await new InvitationStore(db, new TestUser(-1)).IssueShared(receipt.Id, default);
+        var guest = new InvitationStore(db, new TestUser(101));
+        Assert.False((await guest.CheckSharedName(new(code.Token, null), default)).Available);
+        Assert.False((await guest.CheckSharedName(new(code.Token, "  йван  петров "), default)).Available);
+        var duplicate = await Assert.ThrowsAsync<ReceiptException>(() => guest.AcceptShared(new(code.Token, null), default));
+        Assert.Equal(409, duplicate.Status);
+        Assert.Equal("PARTICIPANT_NAME_ALREADY_EXISTS", duplicate.Code);
+        Assert.Equal(400, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            guest.AcceptShared(new(code.Token, "Гость\n"), default))).Status);
+    }
+
+    [PostgresFact]
+    public async Task SharedJoinAndFinalConfirmationUseTheSameReceiptRevision()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new GeneralExpenses.Api.Data.UserEntity { Id = 101, Name = "Автор" },
+            new GeneralExpenses.Api.Data.UserEntity { Id = 202, Name = "Гость" });
+        await db.SaveChangesAsync();
+        var receipt = await database.Run(s => s.CreateOwnedAsync(new() { RequestId = Guid.NewGuid(), Title = "Чай" }), 101);
+        receipt = await database.Run(s => s.AddAsync(Item(receipt, "Чай", 19000), receiptId: receipt.Id), 101);
+        receipt = await database.Run(s => s.SelectAsync(receipt.Items[0].Id, receipt.MyParticipantId!,
+            Select(receipt), receiptId: receipt.Id), 101);
+        var code = await new InvitationStore(db, new TestUser(101)).IssueShared(receipt.Id, default);
+        var latest = receipt;
+        var outcomes = await Task.WhenAll(
+            Succeeds(async () => await database.Run(s => s.FinishAsync(latest.Id, Version(latest)), 101)),
+            Succeeds(async () =>
+            {
+                await using var joining = database.Context();
+                await new InvitationStore(joining, new TestUser(202)).AcceptShared(new(code.Token, null), default);
+            }));
+        Assert.Single(outcomes, success => success);
+        var after = await database.Run(s => s.ReadAsync(receiptId: latest.Id), 101);
+        Assert.Equal(outcomes[0], after.IsCompleted);
+        Assert.Equal(outcomes[0] ? 1 : 2, after.Participants.Length);
+        Assert.Equal(19000, after.Result.Totals[receipt.MyParticipantId!]);
+        Assert.Equal(latest.Revision + 1, after.Revision);
+
+        static async Task<bool> Succeeds(Func<Task> action)
+        {
+            try { await action(); return true; }
+            catch (ReceiptException error) when (error.Status == 409) { return false; }
+        }
+    }
+
+    [Fact]
+    public async Task SharedInvitationUsesBrandedPhotoAndFallsBackToHtmlWithTheSameDirectLink()
+    {
+        var transport = new PrepareTransport(rejectPhoto: true);
+        var services = new ServiceCollection();
+        services.AddHttpClient("TelegramBot").ConfigurePrimaryHttpMessageHandler(() => transport);
+        using var provider = services.BuildServiceProvider();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Telegram:BotToken"] = "test-only", ["Telegram:MiniAppUrl"] = "https://app.example/" }).Build();
+        var share = new TelegramInvitationShare(provider.GetRequiredService<IHttpClientFactory>(), config, new TestUser(101));
+        const string code = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        Assert.Equal("prepared-id", (await share.PrepareShared(code, new("Кофе & торт", "Аня <3"), default)).Id);
+        Assert.Equal(2, transport.Calls.Count);
+        var photo = transport.Calls[0].GetProperty("result");
+        var article = transport.Calls[1].GetProperty("result");
+        Assert.Equal("photo", photo.GetProperty("type").GetString());
+        Assert.Equal("https://app.example/brand/invite.jpg", photo.GetProperty("photo_url").GetString());
+        Assert.Equal("article", article.GetProperty("type").GetString());
+        Assert.Equal(photo.GetProperty("caption").GetString(),
+            article.GetProperty("input_message_content").GetProperty("message_text").GetString());
+        Assert.Contains("<b>Аня &lt;3", photo.GetProperty("caption").GetString());
+        Assert.Contains("Кофе &amp; торт", photo.GetProperty("caption").GetString());
+        foreach (var call in transport.Calls)
+        {
+            Assert.True(call.GetProperty("allow_user_chats").GetBoolean());
+            Assert.False(call.GetProperty("allow_group_chats").GetBoolean());
+            var button = call.GetProperty("result").GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0];
+            Assert.Equal("success", button.GetProperty("style").GetString());
+            Assert.Equal("https://t.me/porovnu_expenses_bot?startapp=join_" + code, button.GetProperty("url").GetString());
+        }
+    }
+
+    [PostgresFact]
+    public async Task SharedLinkAddsGuestsWithoutSeatLimitAndKeepsOnePlacePerAccount()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        const int guestCount = 14;
+        db.Users.AddRange(Enumerable.Range(100, guestCount + 1).Select(id =>
+            new GeneralExpenses.Api.Data.UserEntity { Id = id, Name = $"Гость {id}", Username = id == 100 ? "first_guest" : null }));
+        await db.SaveChangesAsync();
+        var owner = new TestUser(-1);
+        var store = new ReceiptStore(db, owner);
+        var request = new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Кофе", Participants = [] };
+        var receipt = await store.CreateAsync(request);
+        Assert.Empty(receipt.Participants);
+        receipt = await store.AddAsync(Item(receipt, "Кофе", 30000), receiptId: receipt.Id);
+        var receiptId = receipt.Id;
+        var code = await new InvitationStore(db, owner).IssueShared(receiptId, default);
+        var guest = new InvitationStore(db, new TestUser(100));
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() => guest.IssueShared(receiptId, default))).Status);
+        Assert.Equal("first_guest", (await guest.PreviewShared(code.Token, default)).SuggestedName);
+        Assert.Equal(receiptId, (await guest.AcceptShared(new(code.Token, " "), default)).ReceiptId);
+        Assert.Equal(receiptId, (await guest.PreviewShared(code.Token, default)).JoinedReceiptId);
+        Assert.Equal(receiptId, (await guest.AcceptShared(new(code.Token, "Другое имя"), default)).ReceiptId);
+
+        var second = new InvitationStore(db, new TestUser(101));
+        Assert.False((await second.CheckSharedName(new(code.Token, " FIRST_GUEST "), default)).Available);
+        Assert.Equal(409, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            second.AcceptShared(new(code.Token, " FIRST_GUEST "), default))).Status);
+        Assert.Equal("Гость 101", (await second.PreviewShared(code.Token, default)).SuggestedName);
+        for (var id = 101; id < 100 + guestCount; id++)
+            await new InvitationStore(db, new TestUser(id)).AcceptShared(new(code.Token, null), default);
+
+        await using var reopened = database.Context();
+        var publishedAgain = await new InvitationStore(reopened, owner).IssueShared(receiptId, default);
+        Assert.Equal(code, publishedAgain);
+        var replay = await new ReceiptStore(reopened, owner).CreateAsync(request);
+        Assert.Equal(receiptId, replay.Id);
+        Assert.Equal(guestCount, replay.Participants.Length);
+        Assert.Equal("first_guest", replay.Participants[0].Name);
+        Assert.Equal("Гость 113", replay.Participants[^1].Name);
+    }
+
+    [PostgresFact]
+    public async Task ConcurrentSharedJoinsWithSameNameAddOnlyOneParticipantAndCloseWithReceipt()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new GeneralExpenses.Api.Data.UserEntity { Id = 101, Name = "Аня" },
+            new GeneralExpenses.Api.Data.UserEntity { Id = 202, Name = "Борис" });
+        await db.SaveChangesAsync();
+        var owner = new TestUser(-1, true);
+        var store = new ReceiptStore(db, owner);
+        var receipt = await store.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Кофе", Participants = [] });
+        var code = await new InvitationStore(db, owner).IssueShared(receipt.Id, default);
+        var joins = await Task.WhenAll(TryJoin(101, "Аня"), TryJoin(202, " АНЯ "));
+        Assert.Single(joins, result => result);
+        var winner = joins[0] ? 101 : 202;
+        var other = joins[0] ? 202 : 101;
+        receipt = await database.Run(s => s.ReadAsync(receiptId: receipt.Id));
+        var person = Assert.Single(receipt.Participants);
+        receipt = await database.Run(s => s.AddAsync(Item(receipt, "Кофе", 30000), receiptId: receipt.Id));
+        receipt = await database.Run(s => s.SelectAsync(receipt.Items[0].Id, person.Id,
+            new() { InstanceId = receipt.InstanceId, Revision = receipt.Revision, AdminMode = true, Selected = true }, receiptId: receipt.Id));
+        receipt = await database.Run(s => s.AdminConfirmAsync(receipt.Id, null, Version(receipt), true));
+        Assert.True(receipt.IsCompleted);
+        await using var reopened = database.Context();
+        var outsider = new InvitationStore(reopened, new TestUser(other));
+        Assert.Equal(409, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            outsider.AcceptShared(new(code.Token, "Борис"), default))).Status);
+        var member = new InvitationStore(reopened, new TestUser(winner));
+        Assert.Equal(receipt.Id, (await member.PreviewShared(code.Token, default)).JoinedReceiptId);
+
+        async Task<bool> TryJoin(long id, string name)
+        {
+            await using var concurrent = database.Context();
+            try
+            {
+                await new InvitationStore(concurrent, new TestUser(id)).AcceptShared(new(code.Token, name), default);
+                return true;
+            }
+            catch (ReceiptException e) when (e.Status == 409) { return false; }
+        }
+    }
+
+    [PostgresFact]
+    public async Task SharedStartOpensNameFormBeforeCreatingAnyParticipant()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        var code = await new InvitationStore(db, new TestUser(-1)).IssueShared("demo", default);
+        var telegram = new ChatTransport("/start join_" + code.Token);
+        var services = new ServiceCollection();
+        services.AddScoped(_ => database.Context());
+        services.AddScoped<ICurrentUser>(_ => new TestUser(0));
+        services.AddScoped<InvitationStore>();
+        services.AddHttpClient("TelegramBot").ConfigurePrimaryHttpMessageHandler(() => telegram);
+        await using var provider = services.BuildServiceProvider();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Telegram:BotToken"] = "test-only", ["Telegram:MiniAppUrl"] = "https://app.example/"
+        }).Build();
+        using var bot = new TelegramChatBot(provider.GetRequiredService<IHttpClientFactory>(),
+            provider.GetRequiredService<IServiceScopeFactory>(), config, NullLogger<TelegramChatBot>.Instance);
+        await bot.StartAsync(default);
+        try { await telegram.Acknowledged.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { await bot.StopAsync(default); }
+        Assert.Equal(3, telegram.Replies.Count);
+        foreach (var reply in telegram.Replies)
+        {
+            var button = reply.GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0];
+            Assert.Equal("Присоединиться к счёту", button.GetProperty("text").GetString());
+            Assert.Equal("https://app.example/?join=" + code.Token, button.GetProperty("web_app").GetProperty("url").GetString());
+        }
+        Assert.Equal(2, await db.Users.CountAsync(u => u.Id > 0 &&
+            u.WriteAccess == GeneralExpenses.Api.Data.TelegramWriteAccess.Allowed));
+        Assert.Equal(0, (await database.Run(s => s.ReadAsync())).Revision);
+    }
+
+    [PostgresFact]
     public async Task OnlyOwnerCanPrepareActiveInvitationForPrivateUserChats()
     {
         await using var database = await TestDatabase.CreateAsync();
@@ -49,14 +292,18 @@ public sealed partial class PostgresTests
         Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() => invites.ReadForSharing(code.Token, default))).Status);
     }
 
-    private sealed class PrepareTransport : HttpMessageHandler
+    private sealed class PrepareTransport(bool rejectPhoto = false) : HttpMessageHandler
     {
         public JsonElement Payload { get; private set; }
+        public List<JsonElement> Calls { get; } = [];
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Assert.EndsWith("/savePreparedInlineMessage", request.RequestUri!.AbsolutePath);
             Payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
+            Calls.Add(Payload);
+            if (rejectPhoto && Payload.GetProperty("result").GetProperty("type").GetString() == "photo")
+                return new(HttpStatusCode.BadRequest);
             return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { ok = true, result = new { id = "prepared-id" } }) };
         }
     }
@@ -67,7 +314,7 @@ public sealed partial class PostgresTests
         await using var database = await TestDatabase.CreateAsync();
         await using var db = database.Context();
         var code = await new InvitationStore(db, new TestUser(-1)).Issue("demo", "anya", default);
-        var telegram = new ChatTransport(code.Token);
+        var telegram = new ChatTransport("/start invite_" + code.Token);
         var services = new ServiceCollection();
         services.AddScoped(_ => database.Context());
         services.AddScoped<ICurrentUser>(_ => new CurrentUser(new Microsoft.AspNetCore.Http.HttpContextAccessor(), new ConfigurationBuilder().Build()));
@@ -93,14 +340,90 @@ public sealed partial class PostgresTests
             Assert.Equal("https://app.example/?receipt=demo", button.GetProperty("web_app").GetProperty("url").GetString());
         }
         Assert.DoesNotContain("Ужин с друзьями", telegram.Replies[2].GetProperty("text").GetString());
-        Assert.False(await db.Users.AnyAsync(u => u.Id == 202));
+        Assert.True(await db.Users.AnyAsync(u => u.Id == 202 &&
+            u.WriteAccess == GeneralExpenses.Api.Data.TelegramWriteAccess.Allowed));
         var receipt = await database.Run(s => s.ReadAsync(), 101);
         Assert.Equal("anya", receipt.MyParticipantId);
         Assert.Equal(1, receipt.Revision);
     }
 
+    [PostgresFact]
+    public async Task AdminCanRecoverCombinedSettlementFromPrivateChat()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.Add(new GeneralExpenses.Api.Data.UserEntity { Id = 101, Name = "Автор", Username = "owner" });
+        await db.SaveChangesAsync();
+        var admin = new ReceiptStore(db, new TestUser(101, true));
+        var receipt = await admin.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Вечер",
+            Participants = ["Автор", "Аня", "Ира", "Борис", "Даша", "Рома"] });
+        receipt = await admin.IdentifyOwnerAsync(receipt.Id, receipt.Participants[0].Id);
+        receipt = await admin.AddAsync(Item(receipt, "Ужин", 60000), receiptId: receipt.Id);
+        receipt = await admin.SelectAsync(receipt.Items[0].Id, receipt.Participants[1].Id,
+            Select(receipt), receiptId: receipt.Id);
+        receipt = await admin.AdminConfirmAsync(receipt.Id, null, Version(receipt), true);
+        Assert.True(receipt.IsCompleted);
+        Assert.True(receipt.CanRequestAdminSettlement);
+        var message = await db.Messages.SingleAsync();
+        Assert.Equal(101, message.ChatId);
+        Assert.Null(message.OwnerLink);
+        Assert.Contains("Аня — 600,00", message.Text);
+        Assert.Contains("Рома — 0,00", message.Text);
+        var ownSeat = receipt.Participants[0].Id;
+        var guestSeat = receipt.Participants[1].Id;
+        var delivery = await admin.ReadAdminDeliveryAsync(receipt.Id, default);
+        Assert.Equal(new ReceiptDeliveryStatus("pending", IsSummary: true), delivery.Participants[ownSeat]);
+        Assert.Equal("unlinked", delivery.Participants[guestSeat].Status);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            new ReceiptStore(db, new TestUser(101)).ReadAdminDeliveryAsync(receipt.Id, default))).Status);
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            new ReceiptStore(db, new TestUser(202, true)).ReadAdminDeliveryAsync(receipt.Id, default))).Status);
+        var telegram = new ChatTransport("/start settlement_" + receipt.Id);
+        var services = new ServiceCollection();
+        services.AddScoped(_ => database.Context());
+        services.AddScoped<ICurrentUser>(_ => new TestUser(0));
+        services.AddScoped<ReceiptStore>();
+        services.AddHttpClient("TelegramBot").ConfigurePrimaryHttpMessageHandler(() => telegram);
+        await using var provider = services.BuildServiceProvider();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Telegram:BotToken"] = "test-only", ["Telegram:MiniAppUrl"] = "https://app.example/"
+        }).Build();
+        using var rejectedClient = new HttpClient(new RejectedSettlement()) { BaseAddress = new Uri("https://test.invalid/") };
+        using var worker = new SettlementSender(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IHttpClientFactory>(), config, NullLogger<SettlementSender>.Instance);
+        Assert.True(await worker.DeliverNext(db, rejectedClient, default));
+        Assert.Empty(await db.Messages.ToArrayAsync());
+        Assert.Equal("failed", (await admin.ReadAdminDeliveryAsync(receipt.Id, default)).Participants[ownSeat].Status);
+        Assert.True((await admin.ReadAsync(receiptId: receipt.Id)).IsPaid);
+        Assert.True(Assert.Single(await admin.ListAsync()).IsPaid);
+
+        using var bot = new TelegramChatBot(provider.GetRequiredService<IHttpClientFactory>(),
+            provider.GetRequiredService<IServiceScopeFactory>(), config, NullLogger<TelegramChatBot>.Instance);
+        await bot.StartAsync(default);
+        try { await telegram.Acknowledged.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { await bot.StopAsync(default); }
+
+        Assert.Equal(3, telegram.Replies.Count);
+        foreach (var reply in telegram.Replies.Take(2))
+        {
+            Assert.Equal(101, reply.GetProperty("chat_id").GetInt64());
+            Assert.Equal(message.Text, reply.GetProperty("text").GetString());
+            Assert.False(reply.TryGetProperty("reply_markup", out _));
+        }
+        Assert.Equal(202, telegram.Replies[2].GetProperty("chat_id").GetInt64());
+        Assert.Equal("Сводка по этому счёту недоступна.", telegram.Replies[2].GetProperty("text").GetString());
+        Assert.Empty(await db.Messages.ToArrayAsync());
+    }
+
+    private sealed class RejectedSettlement : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+    }
+
     // Подменяем только сеть Telegram. Бот, транзакции и список счетов настоящие.
-    private sealed class ChatTransport(string token) : HttpMessageHandler
+    private sealed class ChatTransport(string command) : HttpMessageHandler
     {
         public List<JsonElement> Replies { get; } = [];
         public TaskCompletionSource Acknowledged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -119,7 +442,7 @@ public sealed partial class PostgresTests
                 return new(HttpStatusCode.OK) { Content = JsonContent.Create(new {
                     ok = true, result = updates.Select(u => new {
                         update_id = u.Item1, message = new {
-                            text = "/start invite_" + token, chat = new { id = u.Item2, type = u.Item3 },
+                            text = command, chat = new { id = u.Item2, type = u.Item3 },
                             from = new { id = u.Item2, first_name = "Тест", is_bot = false }
                         }
                     })

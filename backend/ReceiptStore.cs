@@ -2,6 +2,7 @@ using GeneralExpenses.Api.Auth;
 using System.Data;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using GeneralExpenses.Api.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -20,12 +21,19 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     public Task<bool> CanReadAsync(string receiptId, CancellationToken ct) =>
         Visible.AnyAsync(r => r.Id == receiptId, ct);
 
-    private ReceiptDto View(ReceiptEntity entity) => ReceiptMapping.ToDto(entity) with
+    private ReceiptDto View(ReceiptEntity entity)
     {
-        MyParticipantId = entity.Participants.SingleOrDefault(p => p.UserId == current.Id)?.Id,
-        IsOwner = entity.OwnerUserId == current.Id,
-        CanSelectForOthers = current.CanSelectForOthers
-    };
+        var receipt = ReceiptMapping.ToDto(entity);
+        var userId = current.Id;
+        return receipt with
+        {
+            MyParticipantId = entity.Participants.SingleOrDefault(p => p.UserId == userId)?.Id,
+            IsOwner = entity.OwnerUserId == userId,
+            CanSelectForOthers = current.CanSelectForOthers,
+            CanRequestAdminSettlement = receipt.IsCompleted && userId > 0 &&
+                entity.Participants.Any(p => p.ConfirmedByAdminId == userId)
+        };
+    }
 
     public async Task<ReceiptDto> ReadAsync(CancellationToken ct = default, string receiptId = "demo")
     {
@@ -38,7 +46,8 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     }
 
     private async Task<ReceiptDto> ChangeAsync(Func<ReceiptState, ReceiptDto> change, CancellationToken ct, string receiptId,
-        string? selectingFor = null, bool adminMode = false, ReceiptImportEntity? import = null)
+        string? selectingFor = null, bool adminMode = false, ReceiptImportEntity? import = null,
+        IReadOnlyList<ReceiptPhotoUpload>? photos = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         // FOR UPDATE блокирует строку чека в PostgreSQL до конца транзакции.
@@ -62,12 +71,13 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var actingForParticipant = selectingFor != null && adminMode && current.CanSelectForOthers;
         if (entity.Participants.Any(p => p.Finished && (actingForParticipant ? p.Id == selectingFor : p.UserId == current.Id)))
             throw new ReceiptException(409, "Выбор уже подтверждён. Участнику нужно нажать «Изменить чек».");
-        if (entity.Participants.All(p => p.Finished))
+        if (entity.Participants.Count > 0 && entity.Participants.All(p => p.Finished))
             throw new ReceiptException(409, "Чтобы продолжить распределение, снимите подтверждение кнопкой «Изменить чек».");
         var state = new ReceiptState(before);
         var result = change(state); // Здесь проверяются revision и бизнес-правила.
         ReceiptMapping.Apply(entity, result);
         if (import is not null) db.ReceiptImports.Add(import);
+        if (photos is not null) await StagePhotosAsync(receiptId, photos, ct);
         // Переподтверждают только те, у кого поменялись позиции, доли или суммы.
         foreach (var person in entity.Participants.Where(p => p.Finished))
             if (!ReceiptCalculator.Lines(before, person.Id).SequenceEqual(ReceiptCalculator.Lines(result, person.Id)))
@@ -83,7 +93,8 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     }
 
     public Task<ReceiptDto> AddAsync(ItemRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Add(request), ct, receiptId);
-    public Task<ReceiptDto> ImportAsync(string receiptId, ImportItemsRequest request, CancellationToken ct)
+    public Task<ReceiptDto> ImportAsync(string receiptId, ImportItemsRequest request, CancellationToken ct,
+        IReadOnlyList<ReceiptPhotoUpload>? photos = null)
     {
         if (request.ImportId is not Guid id || id == Guid.Empty)
             throw new ReceiptException(400, "Передайте идентификатор импорта.");
@@ -95,8 +106,11 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
                 { item.Name, item.Amount, item.Quantity, item.ByPortion }))
             : JsonSerializer.SerializeToUtf8Bytes(request.Items);
         var hash = Convert.ToHexString(SHA256.HashData(payload));
+        if (photos is { Count: > 0 })
+            hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                hash + ":" + string.Join(":", photos.Select(p => p.Id)))));
         return ChangeAsync(state => state.Import(request), ct, receiptId,
-            import: new ReceiptImportEntity { ReceiptId = receiptId, ImportId = id, PayloadHash = hash });
+            import: new ReceiptImportEntity { ReceiptId = receiptId, ImportId = id, PayloadHash = hash }, photos: photos);
     }
 
     public async Task EnsureCanImportAsync(string receiptId, CancellationToken ct)
@@ -104,13 +118,62 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var receipt = await Visible.Where(r => r.Id == receiptId).Select(r => new
         {
             r.OwnerUserId,
-            Locked = r.Participants.Any(p => p.UserId == current.Id && p.Finished) || r.Participants.All(p => p.Finished)
+            Locked = r.Participants.Any(p => p.UserId == current.Id && p.Finished) ||
+                (r.Participants.Any() && r.Participants.All(p => p.Finished))
         }).SingleOrDefaultAsync(ct) ?? throw new ReceiptException(404, "Счёт не найден.");
         if (receipt.OwnerUserId != current.Id)
             throw new ReceiptException(403, "Это действие доступно владельцу счёта.");
         if (receipt.Locked)
             throw new ReceiptException(409, "Счёт закрыт для редактирования.");
     }
+
+    public async Task EnsureCanAttachPhotosAsync(string receiptId, CancellationToken ct)
+    {
+        var owner = await Visible.Where(r => r.Id == receiptId).Select(r => (long?)r.OwnerUserId)
+            .SingleOrDefaultAsync(ct) ?? throw new ReceiptException(404, "Счёт не найден.");
+        if (owner != current.Id) throw new ReceiptException(403, "Прикрепить фото может только владелец счёта.");
+    }
+
+    public async Task AttachPhotosAsync(string receiptId, IReadOnlyList<ReceiptPhotoUpload> photos, CancellationToken ct)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        // Загрузка и импорт используют одну блокировку и один порядок снимков.
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM receipts WHERE \"Id\" = {receiptId} FOR UPDATE", ct);
+        await EnsureCanAttachPhotosAsync(receiptId, ct);
+        var changed = await StagePhotosAsync(receiptId, photos, ct);
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        if (changed && updates is not null) await updates.PublishAsync(receiptId);
+    }
+
+    private async Task<bool> StagePhotosAsync(string receiptId, IReadOnlyList<ReceiptPhotoUpload> photos, CancellationToken ct)
+    {
+        var currentPhotos = db.Photos.Where(p => p.ReceiptId == receiptId);
+        var ids = photos.Select(p => p.Id).ToArray();
+        var existing = (await currentPhotos.Where(p => ids.Contains(p.Id)).Select(p => p.Id).ToArrayAsync(ct)).ToHashSet();
+        var added = photos.Where(photo => existing.Add(photo.Id)).ToArray();
+        if (added.Length == 0) return false;
+        var position = await currentPhotos.MaxAsync(p => (long?)p.Position, ct) ?? -1;
+        foreach (var photo in added)
+            db.Photos.Add(new ReceiptPhotoEntity
+            {
+                ReceiptId = receiptId, Id = photo.Id, Name = photo.Name, ContentType = photo.ContentType,
+                Data = photo.Data, Position = ++position
+            });
+        return true;
+    }
+
+    public async Task<ReceiptPhotoDto[]> ListPhotosAsync(string receiptId, CancellationToken ct)
+    {
+        if (!await CanReadAsync(receiptId, ct)) throw new ReceiptException(404, "Счёт не найден.");
+        return await db.Photos.Where(photo => photo.ReceiptId == receiptId)
+            .OrderBy(photo => photo.Position).Select(photo => new ReceiptPhotoDto(photo.Id, photo.Name)).ToArrayAsync(ct);
+    }
+
+    public async Task<ReceiptPhotoEntity> ReadPhotoAsync(string receiptId, string photoId, CancellationToken ct) =>
+        await db.Photos.AsNoTracking().SingleOrDefaultAsync(photo => photo.ReceiptId == receiptId && photo.Id == photoId &&
+            Visible.Any(r => r.Id == receiptId), ct) ?? throw new ReceiptException(404, "Фото не найдено.");
+
     public Task<ReceiptDto> EditAsync(string id, ItemRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Edit(id, request), ct, receiptId);
     public Task<ReceiptDto> DeleteAsync(string id, ChangeRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Delete(id, request), ct, receiptId);
     public Task<ReceiptDto> SelectAsync(string id, string personId, SelectionRequest request, CancellationToken ct = default, string receiptId = "demo") =>
@@ -160,7 +223,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
             entity.Revision++;
             // Последнее подтверждение и очередь сообщений фиксируем под одной блокировкой.
             var after = View(entity);
-            if (after.IsCompleted) await QueueSettlement(entity, after, ct);
+            if (after.IsCompleted) await QueueSettlement(entity, after, asAdmin ? current.Id : null, ct);
             await db.SaveChangesAsync(ct);
         }
         await tx.CommitAsync(ct);
@@ -168,7 +231,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return View(entity);
     }
 
-    private async Task QueueSettlement(ReceiptEntity entity, ReceiptDto receipt, CancellationToken ct)
+    private async Task QueueSettlement(ReceiptEntity entity, ReceiptDto receipt, long? completedByAdmin, CancellationToken ct)
     {
         var owner = await db.Users.AsNoTracking().SingleAsync(u => u.Id == entity.OwnerUserId, ct);
         var link = owner.Id <= 0 ? null : string.IsNullOrWhiteSpace(owner.Username)
@@ -176,13 +239,16 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var people = entity.Participants.OrderBy(p => p.Position).ToArray();
         var summaries = people.Where(p => p.ConfirmedByAdminId > 0).GroupBy(p => p.ConfirmedByAdminId!.Value);
         var summaryRecipients = new HashSet<long>();
+        var messages = new List<ReceiptMessage>();
         foreach (var group in summaries)
         {
             summaryRecipients.Add(group.Key);
-            var ids = people.Where(p => (p.ConfirmedByAdminId ?? p.UserId) == group.Key).Select(p => p.Id).ToArray();
-            foreach (var text in SettlementMessages.ForAdmin(receipt, ids))
-                db.Messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = group.Key,
-                    Text = text, OwnerLink = link, NextAttempt = DateTimeOffset.UtcNow });
+            var texts = group.Key == completedByAdmin
+                ? SettlementMessages.ForAdmin(receipt, people.Select(p => p.Id).ToArray())
+                : AdminSettlement(people, receipt, group.Key);
+            foreach (var text in texts)
+                messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = group.Key,
+                    Text = text, OwnerLink = group.Key == owner.Id ? null : link, NextAttempt = DateTimeOffset.UtcNow });
         }
         foreach (var person in people.Where(p => p.UserId > 0 && !summaryRecipients.Contains(p.UserId.Value)))
         {
@@ -190,11 +256,57 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
             var canPay = !isOwner && receipt.Result.Totals[person.Id] > 0;
             foreach (var text in SettlementMessages.For(receipt, person.Id, isOwner, owner.Name,
                 canPay ? entity.PaymentPhone : null, canPay ? entity.PaymentBank : null, canPay && entity.PaymentUrl != null))
-                db.Messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = person.UserId!.Value,
+                messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = person.UserId!.Value,
                     Text = text, OwnerLink = link, ParseMode = "HTML", PaymentUrl = canPay ? entity.PaymentUrl : null,
                     NextAttempt = DateTimeOffset.UtcNow });
         }
+        db.Messages.AddRange(messages);
+        db.Deliveries.AddRange(messages.GroupBy(message => message.ChatId).Select(group =>
+            new ReceiptDelivery { ReceiptId = entity.Id, ChatId = group.Key, Pending = group.Count() }));
     }
+
+    public async Task<AdminDeliveryDto> ReadAdminDeliveryAsync(string receiptId, CancellationToken ct)
+    {
+        if (!current.CanSelectForOthers) throw new ReceiptException(403, "Доступно только администратору.");
+        var people = await Visible.AsNoTracking().Where(r => r.Id == receiptId)
+            .Select(r => r.Participants.Select(p => new { p.Id, p.UserId, p.ConfirmedByAdminId }).ToArray())
+            .SingleOrDefaultAsync(ct) ?? throw new ReceiptException(404, "Счёт не найден.");
+        var deliveries = await db.Deliveries.AsNoTracking().Where(d => d.ReceiptId == receiptId).ToDictionaryAsync(d => d.ChatId, ct);
+        var chatIds = deliveries.Keys.ToArray();
+        var unavailable = (await db.Users.AsNoTracking()
+            .Where(u => chatIds.Contains(u.Id) && u.WriteAccess == TelegramWriteAccess.Unavailable)
+            .Select(u => u.Id).ToArrayAsync(ct)).ToHashSet();
+        var summaries = people.Where(p => p.ConfirmedByAdminId > 0).Select(p => p.ConfirmedByAdminId!.Value).ToHashSet();
+        ReceiptDeliveryStatus Status(long? chatId)
+        {
+            if (chatId is null or <= 0) return new("unlinked");
+            var status = deliveries.GetValueOrDefault(chatId.Value) switch
+            {
+                { Pending: > 0 } when unavailable.Contains(chatId.Value) => "unavailable",
+                { Pending: > 0 } => "pending",
+                { Failed: > 0 } => "failed",
+                not null => "sent",
+                _ => "unknown"
+            };
+            return new(status, summaries.Contains(chatId.Value));
+        }
+        var separateSummary = summaries.Contains(current.Id) && people.All(p => p.UserId != current.Id);
+        return new(people.ToDictionary(p => p.Id, p => Status(p.UserId)), separateSummary ? Status(current.Id) : null);
+    }
+
+    public async Task<string[]> ReadAdminSettlementFromChat(string receiptId, long chatUserId, CancellationToken ct)
+    {
+        var entity = await Graph.AsNoTracking().SingleOrDefaultAsync(r => r.Id == receiptId &&
+            r.Participants.Any(p => p.ConfirmedByAdminId == chatUserId), ct)
+            ?? throw new ReceiptException(404, "Сводка по этому счёту недоступна.");
+        var receipt = ReceiptMapping.ToDto(entity);
+        if (!receipt.IsCompleted) throw new ReceiptException(409, "Счёт ещё не завершён.");
+        return AdminSettlement(entity.Participants, receipt, chatUserId).ToArray();
+    }
+
+    private static IEnumerable<string> AdminSettlement(IEnumerable<ParticipantEntity> people, ReceiptDto receipt, long adminId) =>
+        SettlementMessages.ForAdmin(receipt, people.Where(p => (p.ConfirmedByAdminId ?? p.UserId) == adminId)
+            .Select(p => p.Id).ToArray());
 
     public async Task<ReceiptDto> IdentifyOwnerAsync(string receiptId, string personId, CancellationToken ct = default)
     {
@@ -221,25 +333,39 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return View(entity);
     }
 
-    public Task<ReceiptSummaryDto[]> ListAsync(CancellationToken ct = default) => Visible.AsNoTracking()
-        .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id)
-        .Select(x => new ReceiptSummaryDto(x.Id, x.Title, x.CreatedAt, x.Participants.Count,
-            x.Items.Count, x.Items.Sum(i => i.Amount),
-            x.OwnerUserId == current.Id, x.InstanceId, x.Revision))
-        .ToArrayAsync(ct);
+    public Task<ReceiptSummaryDto[]> ListAsync(CancellationToken ct = default)
+    {
+        var visible = Visible.AsNoTracking();
+        var cards = from x in visible
+                    // Сумма распределена, когда по каждой ненулевой строке начислена полная стоимость.
+                    let completed = x.Items.Any() && x.Participants.Any() && x.Participants.All(p => p.Finished) &&
+                        x.Items.All(i => i.Amount == 0 || (i.ByPortion
+                            ? i.Amount / i.Quantity * i.Assignments.Sum(a => (long)a.Count) == i.Amount
+                            : i.Assignments.Any()))
+                    orderby x.CreatedAt descending, x.Id
+                    select new ReceiptSummaryDto(x.Id, x.Title, x.CreatedAt, x.Participants.Count,
+                        x.Items.Count, x.Items.Sum(i => i.Amount), x.OwnerUserId == current.Id, x.InstanceId, x.Revision)
+                    {
+                        IsCompleted = completed
+                    };
+        return cards.ToArrayAsync(ct);
+    }
 
     public async Task DeleteReceiptAsync(string id, ChangeRequest version, CancellationToken ct = default)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         // Внешние ключи PostgreSQL в том же DELETE удаляют позиции, участников и назначения.
         var owned = db.Receipts.Where(r => r.Id == id && r.OwnerUserId == current.Id);
-        // Удаление счёта каскадно удаляет его очередь. Даём боту сначала передать итоги.
+        // Даём боту сначала передать активные итоги. Отложенные до разрешения
+        // сообщения удаляются каскадно вместе со счётом, если владелец его удаляет.
+        var activeMessages = db.Messages.Where(m => !db.Users.Any(u =>
+            u.Id == m.ChatId && u.WriteAccess == TelegramWriteAccess.Unavailable));
         var removed = await owned.Where(r => r.InstanceId == version.InstanceId && r.Revision == version.Revision &&
-            !db.Messages.Any(m => m.ReceiptId == r.Id))
+            !activeMessages.Any(m => m.ReceiptId == r.Id))
             .ExecuteDeleteAsync(ct);
         if (removed == 0)
         {
-            if (await owned.AnyAsync(r => db.Messages.Any(m => m.ReceiptId == r.Id), ct))
+            if (await owned.AnyAsync(r => activeMessages.Any(m => m.ReceiptId == r.Id), ct))
                 throw new ReceiptException(409, "Бот отправляет итоги. Удалить счёт можно после рассылки.");
             if (await owned.AnyAsync(ct))
                 throw new ReceiptException(409, "Счёт изменился. Обновите список и подтвердите удаление ещё раз.");
@@ -251,20 +377,34 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         if (updates is not null) await updates.PublishAsync(id);
     }
 
-    public async Task<ReceiptDto> CreateAsync(CreateReceiptRequest request, CancellationToken ct = default)
+    public Task<ReceiptDto> CreateOwnedAsync(CreateReceiptRequest request, CancellationToken ct = default) =>
+        Create(request, true, ct);
+
+    public Task<ReceiptDto> CreateAsync(CreateReceiptRequest request, CancellationToken ct = default) =>
+        Create(request, false, ct);
+
+    private async Task<ReceiptDto> Create(CreateReceiptRequest request, bool bindOwner, CancellationToken ct)
     {
         var title = request.Title?.Trim();
-        var phone = request.PaymentPhone?.Trim();
+        var rawPhone = string.IsNullOrWhiteSpace(request.PaymentPhone) ? null : request.PaymentPhone.Trim();
+        var phone = NormalizePaymentPhone(rawPhone);
         var bank = request.PaymentBank?.Trim();
         var paymentUrl = request.PaymentUrl?.Trim();
         if (paymentUrl != null && (!Uri.TryCreate(paymentUrl, UriKind.Absolute, out var url)
             || url.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(url.Host) || url.UserInfo.Length > 0))
             throw new ReceiptException(400, "Введите HTTPS-ссылку на перевод от вашего банка.");
         var names = request.Participants?.Select(x => x?.Trim() ?? "").ToArray() ?? [];
+        if (bindOwner)
+        {
+            var profile = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == current.Id, ct)
+                ?? throw new ReceiptException(403, "Войдите, чтобы создать счёт.");
+            names = [ParticipantNames.Resolve(request.OwnerName,
+                ParticipantNames.Normalize(profile.Name) ?? ParticipantNames.Normalize(profile.Username))];
+        }
         if (request.RequestId is null || request.RequestId == Guid.Empty || string.IsNullOrEmpty(title) || title.Length > 100
-            || names.Length is < 1 or > 12 || names.Any(x => x.Length is < 1 or > 100)
+            || names.Any(x => x.Length is < 1 or > 100)
             || names.Distinct(StringComparer.OrdinalIgnoreCase).Count() != names.Length)
-            throw new ReceiptException(400, "Введите название и от 1 до 12 разных имён участников (до 100 символов каждое).");
+            throw new ReceiptException(400, "Введите название счёта. Имена участников должны различаться и быть не длиннее 100 символов.");
 
         // Клиент сохраняет RequestId до успешного ответа. Повтор после потери связи
         // возвращает уже созданный счёт, а не создаёт второй. SQL параметризован.
@@ -275,19 +415,27 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         if (existing is not null)
         {
             if (existing.OwnerUserId != current.Id) throw new ReceiptException(404, "Счёт не найден.");
-            var sameNames = existing.Participants.OrderBy(x => x.Position).Select(x => x.Name).SequenceEqual(names);
-            if (existing.Title != title || !sameNames || existing.PaymentPhone != phone || existing.PaymentBank != bank || existing.PaymentUrl != paymentUrl) throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
+            var sameNames = existing.Participants.Where(p => !p.JoinedBySharedLink)
+                .OrderBy(x => x.Position).Select(x => x.Name).SequenceEqual(names);
+            // Повтор запроса может относиться к счёту со старым форматом реквизитов.
+            var samePhone = existing.PaymentPhone == rawPhone ||
+                (phone is not null && NormalizePaymentPhone(existing.PaymentPhone) == phone);
+            if (existing.Title != title || !sameNames || !samePhone || existing.PaymentBank != bank || existing.PaymentUrl != paymentUrl) throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
             await transaction.CommitAsync(ct);
             return View(existing);
         }
         if (await db.DeletedReceipts.AnyAsync(r => r.Id == id, ct))
             throw new ReceiptException(409, "Этот счёт уже удалён. Создайте новый счёт.");
+        if (rawPhone is not null && phone is null)
+            throw new ReceiptException(400, "Введите российский мобильный номер, например +7 (999) 123-45-67.");
         var people = names.Select(name => new Participant(Guid.NewGuid().ToString(), name,
-            System.Globalization.StringInfo.GetNextTextElement(name))).ToArray();
+            InvitationStore.InitialForName(name))).ToArray();
         var snapshot = new ReceiptDto(people, [], [], ReceiptCalculator.Calculate([], new Dictionary<string, string[]>(), people),
             0, Guid.NewGuid().ToString(), id, title, DateTimeOffset.UtcNow);
         var entity = ReceiptMapping.Create(snapshot);
         entity.OwnerUserId = current.Id;
+        entity.SharedInviteToken = InvitationStore.NewSharedToken();
+        if (bindOwner) entity.Participants[0].UserId = current.Id;
         entity.PaymentPhone = phone;
         entity.PaymentBank = bank;
         entity.PaymentUrl = paymentUrl;
@@ -295,6 +443,14 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
         return View(entity);
+    }
+
+    private static string? NormalizePaymentPhone(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone) || phone.Length > 32) return null;
+        var compact = Regex.Replace(phone.Trim(), @"[ ()\u00a0\u202f-]", "");
+        var match = Regex.Match(compact, @"\A(?:\+?7|8)?(9[0-9]{9})\z");
+        return match.Success ? "+7" + match.Groups[1].Value : null;
     }
     public static async Task InitializeAsync(ExpensesDbContext db, ReceiptDto? import = null, CancellationToken ct = default)
     {

@@ -7,11 +7,15 @@ using Microsoft.AspNetCore.WebUtilities;
 namespace GeneralExpenses.Api.Auth;
 
 public record VerifiedTelegramUser(long Id, string Name, string? Username);
+public record TelegramLaunch(VerifiedTelegramUser User, DateTimeOffset IssuedAt, bool AllowsWrite, string? StartParam);
 
 // Проверяем исходную строку initData, а не доверяем присланным отдельно id и имени.
 public static class TelegramInitData
 {
-    public static VerifiedTelegramUser? Validate(string raw, string token, DateTimeOffset now)
+    public static VerifiedTelegramUser? Validate(string raw, string token, DateTimeOffset now) =>
+        ValidateLaunch(raw, token, now)?.User;
+
+    public static TelegramLaunch? ValidateLaunch(string raw, string token, DateTimeOffset now)
     {
         if (string.IsNullOrWhiteSpace(token) || string.IsNullOrEmpty(raw) || raw.Length > 16384) return null;
         try
@@ -38,7 +42,11 @@ public static class TelegramInitData
             if (root.TryGetProperty("last_name", out var last) && last.ValueKind == JsonValueKind.String) name += " " + last.GetString();
             string? username = root.TryGetProperty("username", out var handle) && handle.ValueKind == JsonValueKind.String ? handle.GetString() : null;
             if (string.IsNullOrWhiteSpace(name) || name.Length > 256 || username?.Length > 64) return null;
-            return new(value, name, username);
+            var allowsWrite = root.TryGetProperty("allows_write_to_pm", out var access) && access.ValueKind == JsonValueKind.True;
+            var startParam = fields.TryGetValue("start_param", out var start) ? start.ToString() : null;
+            if (startParam is not { Length: > 0 and <= 512 } ||
+                !startParam.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')) startParam = null;
+            return new(new(value, name, username), issued, allowsWrite, startParam);
         }
         catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException or InvalidOperationException)
         {

@@ -1,8 +1,53 @@
 using GeneralExpenses.Api;
+using GeneralExpenses.Api.Data;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 
 public sealed partial class PostgresTests
 {
+    [PostgresFact]
+    public async Task OriginalPhotosAreSavedWithItemsAndSharedOnlyWithReceiptParticipants()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new UserEntity { Id = 101, Name = "Автор" }, new UserEntity { Id = 202, Name = "Гость" });
+        await db.SaveChangesAsync();
+        var owner = new ReceiptStore(db, new TestUser(101));
+        var receipt = await owner.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Обед", Participants = ["Гость"] });
+        var code = await new InvitationStore(db, new TestUser(101)).Issue(receipt.Id, receipt.Participants[0].Id, default);
+        await new InvitationStore(db, new TestUser(202)).Accept(code.Token, default);
+        receipt = await database.Run(s => s.ReadAsync(receiptId: receipt.Id), 101);
+        var id = receipt.Id;
+        var top = new ReceiptPhotoUpload("начало.jpg", "image/jpeg", [1, 2]);
+        var bottom = new ReceiptPhotoUpload("итог.jpg", "image/jpeg", [3, 4]);
+        ImportItemsRequest Import(long version) => new() { ImportId = Guid.Parse("e7cd354f-7e53-4971-8cbd-4d083affd2ce"),
+            InstanceId = receipt.InstanceId, Revision = version, Items = [new("Чай", 12500, 1, false)] };
+
+        Assert.Equal(409, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            database.Run(s => s.ImportAsync(id, Import(receipt.Revision - 1), default, [top, bottom]), 101))).Status);
+        Assert.Empty(await owner.ListPhotosAsync(id, default));
+        var saved = await database.Run(s => s.ImportAsync(id, Import(receipt.Revision), default, [top, bottom]), 101);
+        await database.Run(s => s.ImportAsync(id, Import(receipt.Revision), default, [top, bottom]), 101);
+        Assert.Single(saved.Items);
+        var guest = new ReceiptStore(db, new TestUser(202));
+        Assert.Equal(new[] { top.Name, bottom.Name }, (await guest.ListPhotosAsync(id, default)).Select(photo => photo.Name));
+        Assert.Equal(bottom.Data, (await guest.ReadPhotoAsync(id, bottom.Id, default)).Data);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() => guest.AttachPhotosAsync(id, [top], default))).Status);
+        var stranger = new ReceiptStore(db, new TestUser(303, true));
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() => stranger.ReadPhotoAsync(id, bottom.Id, default))).Status);
+
+        var original = new ReceiptPhotoUpload("оригинал.png", "image/png", [5, 6]);
+        await Task.WhenAll(new[] { 1, 2 }.Select(async _ =>
+        {
+            await using var context = database.Context();
+            await new ReceiptStore(context, new TestUser(101)).AttachPhotosAsync(id, [top, original], default);
+        }));
+        Assert.Equal(new[] { top.Name, bottom.Name, original.Name },
+            (await guest.ListPhotosAsync(id, default)).Select(photo => photo.Name));
+        await owner.DeleteReceiptAsync(id, Version(saved));
+        Assert.Empty(await db.Photos.Where(photo => photo.ReceiptId == id).ToArrayAsync());
+    }
+
     [PostgresFact]
     public async Task ReceiptImportIsAtomicAndRepeatingTheRequestDoesNotDuplicateItems()
     {

@@ -41,9 +41,10 @@ public static class SettlementMessages
         static string Escape(string value) => System.Net.WebUtility.HtmlEncode(value);
         var person = receipt.Participants.Single(p => p.Id == personId);
         var label = owner ? "Ваша доля" : "К оплате";
-        var title = $"🍽 <b>Поровну</b>\nСчёт: <b>{Escape(receipt.Title)}</b>";
-        var header = $"{title}\n\n👤 <b>{Escape(person.Name)}</b>\n💰 <b>{label}: {Money(receipt.Result.Totals[personId])}</b>\n\n<b>Ваши позиции:</b>";
-        var message = new StringBuilder(header);
+        var summary = $"🍽 <b>Поровну</b> · {Escape(receipt.Title)}\n\n" +
+            $"<b>{label}: {Money(receipt.Result.Totals[personId])}</b>\n{Escape(person.Name)}";
+        var positions = $"{summary}\n\n<b>Ваши позиции</b>";
+        var message = new StringBuilder(positions);
         var lines = ReceiptCalculator.Lines(receipt, personId);
         foreach (var line in lines)
         {
@@ -56,24 +57,28 @@ public static class SettlementMessages
             if (message.Length + text.Length > 3900)
             {
                 yield return message.ToString();
-                message = new StringBuilder(header);
+                message = new StringBuilder(positions);
             }
             message.Append(text);
         }
         if (lines.Length == 0) message.Append("\nВы не выбирали позиций.");
         if (!owner && receipt.Result.Totals[personId] > 0)
         {
-            var footer = new StringBuilder($"\n\n📲 <b>Получатель:</b> {Escape(recipient)}");
-            if (!string.IsNullOrWhiteSpace(phone)) footer.Append($"\n📱 <b>Телефон:</b> <code>{Escape(phone)}</code>");
-            if (!string.IsNullOrWhiteSpace(bank)) footer.Append($"\n🏦 <b>Банк:</b> {Escape(bank)}");
-            if (!string.IsNullOrWhiteSpace(phone))
-                footer.Append(hasPaymentLink
-                    ? "\n\nЕсли оплата через кнопку недоступна — скопируйте номер телефона и переведите вручную."
-                    : "\n\nСкопируйте номер телефона для перевода.");
+            var hasBank = !string.IsNullOrWhiteSpace(bank);
+            var hasPhone = !string.IsNullOrWhiteSpace(phone);
+            var footer = new StringBuilder("\n\n");
+            if (hasBank || hasPhone || hasPaymentLink) footer.Append("<b>Реквизиты для перевода</b>\n");
+            footer.Append($"Получатель: {Escape(recipient)}");
+            if (hasBank) footer.Append($"\nБанк: {Escape(bank!)}");
+            if (hasPhone)
+            {
+                footer.Append($"\nТелефон: <code>{Escape(phone!)}</code>");
+                if (hasPaymentLink) footer.Append("\n\nЕсли кнопка недоступна, переведите по номеру телефона.");
+            }
             if (message.Length + footer.Length > 3900)
             {
                 yield return message.ToString();
-                message = new StringBuilder(title);
+                message = new StringBuilder(summary);
             }
             message.Append(footer);
         }

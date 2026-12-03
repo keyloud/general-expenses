@@ -21,7 +21,7 @@ public sealed class ReceiptsController(ReceiptStore store) : ControllerBase
     {
         try
         {
-            var receipt = await store.CreateAsync(request, HttpContext.RequestAborted);
+            var receipt = await store.CreateOwnedAsync(request, HttpContext.RequestAborted);
             return Created($"/api/receipts/{receipt.Id}", receipt);
         }
         catch (ReceiptException error) { return Problem(statusCode: error.Status, title: error.Message); }

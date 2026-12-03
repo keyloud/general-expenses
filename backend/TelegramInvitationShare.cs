@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text.Json;
 using GeneralExpenses.Api.Auth;
 
@@ -9,25 +10,58 @@ public sealed class TelegramInvitationShare(IHttpClientFactory clients, IConfigu
 {
     private sealed record TelegramResponse(bool Ok, PreparedInvitation? Result);
 
-    public async Task<PreparedInvitation> Prepare(string code, InvitationInfo invite, CancellationToken ct)
+    public Task<PreparedInvitation> Prepare(string code, InvitationInfo invite, CancellationToken ct) =>
+        PrepareMessage(Article($"https://t.me/porovnu_expenses_bot?start=invite_{code}",
+            $"Приглашение для {invite.ParticipantName} в счёт «{invite.Title}»."), ct);
+
+    public async Task<PreparedInvitation> PrepareShared(string code, SharedInvitationMessage invite, CancellationToken ct)
+    {
+        var url = $"https://t.me/porovnu_expenses_bot?startapp=join_{code}";
+        var message = $"<b>{WebUtility.HtmlEncode(invite.OwnerName)} приглашает вас разделить счёт!</b>\n\n"
+            + $"Счёт: «{WebUtility.HtmlEncode(invite.Title)}»\n\n"
+            + "Присоединяйтесь и выберите свои позиции. Поровну посчитает, сколько нужно перевести.\n\n"
+            + "────────────────\n\n<i>Вместе вкуснее. Поровну проще.</i>";
+        if (Uri.TryCreate(config["Telegram:MiniAppUrl"], UriKind.Absolute, out var app) && app.Scheme == Uri.UriSchemeHttps)
+        {
+            var logo = new Uri(app, "/brand/invite.jpg").AbsoluteUri;
+            var photo = new
+            {
+                type = "photo", id = Guid.NewGuid().ToString("N"), title = "Приглашение в Поровну",
+                photo_url = logo, thumbnail_url = logo, caption = message, parse_mode = "HTML",
+                reply_markup = Keyboard(url)
+            };
+            try { return await PrepareMessage(photo, ct); }
+            catch (ReceiptException error) when (error.Status == 502 && !ct.IsCancellationRequested)
+            {
+                // Текстовое приглашение подходит и тогда, когда Telegram не может загрузить изображение.
+            }
+        }
+        return await PrepareMessage(Article(url, message, "HTML"), ct);
+    }
+
+    private static object Keyboard(string url) =>
+        new { inline_keyboard = new[] { new[] { new { text = "Присоединиться к счёту", url, style = "success" } } } };
+
+    private static object Article(string url, string message, string? format = null) => new
+    {
+        type = "article", id = Guid.NewGuid().ToString("N"), title = "Приглашение в Поровну",
+        input_message_content = new { message_text = message, parse_mode = format },
+        reply_markup = Keyboard(url)
+    };
+
+    private async Task<PreparedInvitation> PrepareMessage(object result, CancellationToken ct)
     {
         var ownerId = current.Id;
         if (ownerId <= 0) throw new ReceiptException(400, "Откройте чек в Telegram для выбора получателя.");
         var token = config["Telegram:BotToken"];
         if (string.IsNullOrWhiteSpace(token)) throw new ReceiptException(503, "Отправка через Telegram недоступна.");
 
-        var url = $"https://t.me/porovnu_expenses_bot?start=invite_{code}";
         var payload = new
         {
             // Это ID отправителя из сессии. Получателя он выберет в самом Telegram.
             user_id = ownerId,
             allow_user_chats = true, allow_group_chats = false, allow_channel_chats = false, allow_bot_chats = false,
-            result = new
-            {
-                type = "article", id = Guid.NewGuid().ToString("N"), title = "Приглашение в Поровну",
-                input_message_content = new { message_text = $"Приглашение для {invite.ParticipantName} в счёт «{invite.Title}»." },
-                reply_markup = new { inline_keyboard = new[] { new[] { new { text = "Присоединиться к счёту", url } } } }
-            }
+            result
         };
         using var client = clients.CreateClient("TelegramBot");
         try

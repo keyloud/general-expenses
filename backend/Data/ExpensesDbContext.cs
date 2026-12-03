@@ -6,9 +6,11 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
 {
     public DbSet<UserEntity> Users => Set<UserEntity>();
     public DbSet<ReceiptMessage> Messages => Set<ReceiptMessage>();
+    public DbSet<ReceiptDelivery> Deliveries => Set<ReceiptDelivery>();
     public DbSet<ReceiptEntity> Receipts => Set<ReceiptEntity>();
     public DbSet<DeletedReceiptEntity> DeletedReceipts => Set<DeletedReceiptEntity>();
     public DbSet<ReceiptImportEntity> ReceiptImports => Set<ReceiptImportEntity>();
+    public DbSet<ReceiptPhotoEntity> Photos => Set<ReceiptPhotoEntity>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
@@ -17,10 +19,20 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         import.ToTable("receipt_imports").HasKey(r => new { r.ReceiptId, r.ImportId });
         import.Property(r => r.PayloadHash).HasMaxLength(64);
         import.HasOne<ReceiptEntity>().WithMany().HasForeignKey(r => r.ReceiptId);
+        var photo = model.Entity<ReceiptPhotoEntity>();
+        photo.ToTable("receipt_photos").HasKey(p => new { p.ReceiptId, p.Id });
+        photo.HasOne<ReceiptEntity>().WithMany().HasForeignKey(p => p.ReceiptId);
+        photo.Property(p => p.Id).HasMaxLength(64);
+        photo.Property(p => p.Name).HasMaxLength(160);
+        photo.Property(p => p.ContentType).HasMaxLength(32);
+        photo.HasIndex(p => new { p.ReceiptId, p.Position });
         var message = model.Entity<ReceiptMessage>();
         message.ToTable("receipt_messages");
         message.HasOne<ReceiptEntity>().WithMany().HasForeignKey(m => m.ReceiptId);
         message.HasIndex(m => m.NextAttempt);
+        var delivery = model.Entity<ReceiptDelivery>();
+        delivery.ToTable("receipt_deliveries").HasKey(d => new { d.ReceiptId, d.ChatId });
+        delivery.HasOne<ReceiptEntity>().WithMany().HasForeignKey(d => d.ReceiptId);
         model.Entity<ItemEntity>().Property(i => i.Quantity).HasDefaultValue(1);
         model.Entity<AssignmentEntity>().Property(a => a.Count).HasDefaultValue(1);
         var user = model.Entity<UserEntity>();
@@ -29,11 +41,14 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         user.Property(x => x.Id).ValueGeneratedNever();
         user.Property(x => x.Name).HasMaxLength(256);
         user.Property(x => x.Username).HasMaxLength(64);
+        user.Property(x => x.WriteAccess).HasDefaultValue(TelegramWriteAccess.Unknown);
         // Старые счета принадлежат этому аккаунту, а не первому посетителю Telegram.
         user.HasData(new UserEntity { Id = -1, Name = "Локальный разработчик" });
 
         var receipt = model.Entity<ReceiptEntity>();
         receipt.Property(x => x.OwnerUserId).HasDefaultValue(-1L);
+        receipt.Property(x => x.SharedInviteToken).HasMaxLength(48);
+        receipt.HasIndex(x => x.SharedInviteToken).IsUnique();
         receipt.HasOne<UserEntity>().WithMany().HasForeignKey(x => x.OwnerUserId).OnDelete(DeleteBehavior.Restrict);
         receipt.ToTable("receipts"); // Настраиваем таблицу
         receipt.HasKey(x => x.Id); // Настраиваем первичный ключ

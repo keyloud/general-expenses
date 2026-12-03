@@ -10,7 +10,7 @@ public record InvitationInfo(string Title, string ParticipantName);
 public record InvitationCode(string Token);
 public record JoinedReceipt(string ReceiptId, string Title);
 
-public sealed class InvitationStore(ExpensesDbContext db, ICurrentUser current, ReceiptUpdates? updates = null)
+public sealed partial class InvitationStore(ExpensesDbContext db, ICurrentUser current, ReceiptUpdates? updates = null)
 {
     private static ReceiptException Unavailable() => new(404, "Приглашение недействительно. Попросите новую ссылку у владельца.");
     private static string Digest(string token) =>

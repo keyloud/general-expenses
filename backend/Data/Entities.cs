@@ -7,10 +7,16 @@ public sealed class UserEntity
     public long Id { get; set; }
     public string Name { get; set; } = "";
     public string? Username { get; set; }
+    public TelegramWriteAccess WriteAccess { get; set; }
+    public DateTimeOffset? WriteAccessObservedAt { get; set; }
+    public DateTimeOffset? WriteAccessChangedAt { get; set; }
 }
+
+public enum TelegramWriteAccess { Unknown, Allowed, Unavailable }
 public sealed class ReceiptEntity
 {
     public string Id { get; set; } = "demo";
+    public string? SharedInviteToken { get; set; }
     public string? PaymentPhone { get; set; }
     public string? PaymentBank { get; set; }
     public string? PaymentUrl { get; set; }
@@ -36,6 +42,17 @@ public sealed class ReceiptImportEntity
     public required string PayloadHash { get; init; }
 }
 
+public sealed class ReceiptPhotoEntity
+{
+    public required string ReceiptId { get; init; }
+    // Хеш содержимого не даёт сохранить одинаковый снимок повторно.
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public required string ContentType { get; init; }
+    public required byte[] Data { get; init; }
+    public long Position { get; init; }
+}
+
 public sealed class ParticipantEntity
 {
     public bool Finished { get; set; }
@@ -44,6 +61,7 @@ public sealed class ParticipantEntity
     // Имя для расчёта существует до того, как участник примет приглашение.
     public long? UserId { get; set; }
     public string? InviteHash { get; set; }
+    public bool JoinedBySharedLink { get; set; }
     public DateTimeOffset? InviteExpiresAt { get; set; }
     public string ReceiptId { get; set; } = "demo";
     public string Id { get; set; } = "";
@@ -86,4 +104,12 @@ public sealed class ReceiptMessage
     public string? PaymentUrl { get; set; }
     public string? OwnerLink { get; set; }
     public DateTimeOffset NextAttempt { get; set; }
+}
+
+public sealed class ReceiptDelivery
+{
+    public required string ReceiptId { get; init; }
+    public long ChatId { get; init; }
+    public int Pending { get; set; }
+    public int Failed { get; set; }
 }

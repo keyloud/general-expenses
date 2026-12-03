@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 
 namespace GeneralExpenses.Api;
 
@@ -9,6 +10,8 @@ public record ReceiptItem(string Id, string Name, string Detail, long Amount, in
     bool ByPortion = false, Dictionary<string, int>? Counts = null,
     decimal? PurchaseQuantity = null, string? PurchaseUnit = null, long? PurchaseUnitAmount = null, bool IsImported = false);
 public record ReceiptTotals(Dictionary<string, long> Totals, long Unassigned, long Total); // 	Суммы участников, нераспределённый остаток и общий итог
+public record ReceiptDeliveryStatus(string Status, bool IsSummary = false);
+public record AdminDeliveryDto(Dictionary<string, ReceiptDeliveryStatus> Participants, ReceiptDeliveryStatus? Summary);
 ///
 public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
     Dictionary<string, string[]> Assignments, ReceiptTotals Result, long Revision,
@@ -16,7 +19,9 @@ public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
     string? MyParticipantId = null, bool IsOwner = false, bool CanSelectForOthers = false)
 {
     // Данные уже сохраняются в БД. Правило действует и для ранее завершённых чеков.
-    public bool IsCompleted => Items.Length > 0 && Result.Unassigned == 0 && Participants.All(p => p.Finished);
+    public bool IsCompleted => Items.Length > 0 && Participants.Length > 0 && Result.Unassigned == 0 && Participants.All(p => p.Finished);
+    public bool IsPaid => IsCompleted;
+    public bool CanRequestAdminSettlement { get; init; }
 }
 /// <summary>
 /// Общие поля запроса на изменение.
@@ -54,21 +59,29 @@ public sealed class SelectionRequest : ChangeRequest
     [Required] public bool? Selected { get; init; }
 }
 
-public sealed class ReceiptException(int status, string message) : Exception(message)
+public sealed class ReceiptException(int status, string message, string? code = null) : Exception(message)
 {
     public int Status { get; } = status;
+    public string? Code { get; } = code;
 }
 
 
 // Краткие карточки списка не загружают все блюда и назначения участников.
 public record ReceiptSummaryDto(string Id, string Title, DateTimeOffset CreatedAt, int ParticipantCount, int ItemCount,
-    long Total, bool CanDelete, string InstanceId, long Revision);
+    long Total, bool CanDelete, string InstanceId, long Revision)
+{
+    public bool IsCompleted { get; init; }
+    public bool IsPaid => IsCompleted;
+}
+
+public record ReceiptPhotoDto(string Id, string Name);
 public sealed class CreateReceiptRequest
 {
     [Required] public Guid? RequestId { get; init; }
     [Required, StringLength(100)] public string? Title { get; init; }
-    [StringLength(32), Phone] public string? PaymentPhone { get; init; }
+    [StringLength(32)] public string? PaymentPhone { get; init; }
     [StringLength(100)] public string? PaymentBank { get; init; }
     [StringLength(512)] public string? PaymentUrl { get; init; }
-    [Required, MinLength(1), MaxLength(12)] public string[]? Participants { get; init; }
+    [StringLength(100)] public string? OwnerName { get; init; }
+    [JsonIgnore] public string[]? Participants { get; init; }
 }
