@@ -10,6 +10,9 @@ internal static class ParticipantNames
 
     public static string Key(string value) => Regex.Replace(value.Normalize(NormalizationForm.FormC), @"\s+", " ").Trim();
 
+    public static bool Exists(IEnumerable<string> names, string name) =>
+        names.Any(existing => string.Equals(Key(existing), name, StringComparison.OrdinalIgnoreCase));
+
     public static string? Normalize(string? value)
     {
         if (value is null || value.Any(char.IsControl)) return null;

@@ -22,6 +22,12 @@ public sealed class ReceiptEntity
     public string? PaymentUrl { get; set; }
     public long OwnerUserId { get; set; } = -1;
     public string Title { get; set; } = "Ужин с друзьями";
+    public ReceiptCategory? Category { get; set; }
+    public ReceiptCategorySource CategorySource { get; set; }
+    // Исходный выбор нужен для повторов создания с тем же RequestId.
+    public ReceiptCategory? CreatedCategory { get; set; }
+    public ReceiptCategory? RecognizedCategory { get; set; }
+    public string? Phrase { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public string InstanceId { get; set; } = Guid.NewGuid().ToString();
     public long Revision { get; set; }
@@ -62,6 +68,7 @@ public sealed class ParticipantEntity
     public long? UserId { get; set; }
     public string? InviteHash { get; set; }
     public bool JoinedBySharedLink { get; set; }
+    public bool AddedLocally { get; set; }
     public DateTimeOffset? InviteExpiresAt { get; set; }
     public string ReceiptId { get; set; } = "demo";
     public string Id { get; set; } = "";

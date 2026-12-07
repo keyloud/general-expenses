@@ -6,6 +6,90 @@ using Xunit;
 public sealed partial class PostgresTests
 {
     [PostgresFact]
+    public async Task CategoriesAreVersionedAndCommittedTogetherWithImportedPositions()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        var creation = new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Общие расходы", Participants = ["Аня"] };
+        var receipt = await database.Run(store => store.CreateAsync(creation));
+        Assert.Null(receipt.Category);
+        Assert.Equal(ReceiptCategorySource.Automatic, receipt.CategorySource);
+        Assert.NotEmpty(receipt.Phrase!);
+
+        ImportItemsRequest Import(ReceiptDto version, ReceiptCategory suggestion, ReceiptCategorySelection? selection = null,
+            long amount = 100) => new()
+        {
+            InstanceId = version.InstanceId, Revision = version.Revision, ImportId = Guid.NewGuid(),
+            Items = [new("Покупка", amount, 1, false)], RecognizedCategory = suggestion, CategorySelection = selection
+        };
+        var declined = Import(receipt, ReceiptCategory.Travel, amount: -1);
+        await Assert.ThrowsAsync<ReceiptException>(() => database.Run(store => store.ImportAsync(receipt.Id, declined, default)));
+        var afterFailure = await database.Run(store => store.ReadAsync(receiptId: receipt.Id));
+        Assert.Null(afterFailure.Category);
+        Assert.Null(afterFailure.RecognizedCategory);
+
+        var firstImport = Import(receipt, ReceiptCategory.Retail);
+        var retail = await database.Run(store => store.ImportAsync(receipt.Id, firstImport, default));
+        Assert.Equal(ReceiptCategory.Retail, retail.Category);
+        Assert.Equal(ReceiptCategory.Retail, retail.RecognizedCategory);
+        Assert.Equal(ReceiptCategorySource.Automatic, retail.CategorySource);
+        Assert.Equal(ReceiptCategories.Phrase(receipt.Id, retail.Category), retail.Phrase);
+        var retry = await database.Run(store => store.ImportAsync(receipt.Id, firstImport, default));
+        Assert.Equal(retail.Revision, retry.Revision);
+        Assert.Equal(retail.Items[0].Id, Assert.Single(retry.Items).Id);
+
+        var repeatedWithAnotherType = await database.Run(store => store.ImportAsync(receipt.Id, Import(retail, ReceiptCategory.Bar), default));
+        Assert.Equal(ReceiptCategory.Retail, repeatedWithAnotherType.Category);
+        Assert.Equal(retail.Phrase, repeatedWithAnotherType.Phrase);
+        var choose = new ReceiptCategoryRequest { InstanceId = receipt.InstanceId, Revision = repeatedWithAnotherType.Revision, Category = ReceiptCategory.Travel };
+        var travel = await database.Run(store => store.ChangeCategoryAsync(receipt.Id, choose, default));
+        var conflict = await Assert.ThrowsAsync<ReceiptException>(() => database.Run(store => store.ChangeCategoryAsync(receipt.Id, choose, default)));
+        Assert.Equal(409, conflict.Status);
+        var importWithManualCategory = await database.Run(store => store.ImportAsync(receipt.Id,
+            Import(travel, ReceiptCategory.HomeAndRepair), default));
+        Assert.Equal(ReceiptCategory.Travel, importWithManualCategory.Category);
+        Assert.Equal(ReceiptCategorySource.Manual, importWithManualCategory.CategorySource);
+        Assert.Equal(travel.Phrase, importWithManualCategory.Phrase);
+
+        var automatic = await database.Run(store => store.ChangeCategoryAsync(receipt.Id,
+            new() { InstanceId = receipt.InstanceId, Revision = importWithManualCategory.Revision }, default));
+        Assert.Equal(retail.Category, automatic.Category);
+        Assert.Equal(retail.Phrase, automatic.Phrase);
+        var reviewOverride = Import(automatic, ReceiptCategory.Entertainment, new(ReceiptCategory.HomeAndRepair));
+        var edited = await database.Run(store => store.ImportAsync(receipt.Id, reviewOverride, default));
+        Assert.Equal(ReceiptCategory.HomeAndRepair, edited.Category);
+        Assert.Equal(ReceiptCategorySource.Manual, edited.CategorySource);
+        Assert.Equal(ReceiptCategory.Retail, edited.RecognizedCategory);
+        Assert.Equal(edited.Id, (await database.Run(store => store.CreateAsync(creation))).Id);
+    }
+
+    [PostgresFact]
+    public async Task FinishingTheReceiptFreezesTheManualCategoryAndItsPhrase()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.Add(new UserEntity { Id = 101, Name = "Автор" });
+        await db.SaveChangesAsync();
+        var receipt = await database.Run(store => store.CreateOwnedAsync(new()
+        {
+            RequestId = Guid.NewGuid(), Title = "Кино", Category = ReceiptCategory.Entertainment
+        }), 101);
+        Assert.Equal(ReceiptCategorySource.Manual, receipt.CategorySource);
+        var phrase = receipt.Phrase;
+        var id = receipt.Id;
+        var person = Assert.Single(receipt.Participants);
+        receipt = await database.Run(store => store.AddAsync(Item(receipt, "Билет", 10000), receiptId: id), 101);
+        receipt = await database.Run(store => store.SelectAsync(receipt.Items[0].Id, person.Id, Select(receipt), receiptId: id), 101);
+        receipt = await database.Run(store => store.FinishAsync(id, Version(receipt)), 101);
+        Assert.True(receipt.IsCompleted);
+        var queued = SettlementMessages.Read((await db.Messages.AsNoTracking().SingleAsync()).Text);
+        Assert.Equal(receipt.Category, queued.Category);
+        Assert.Equal(phrase, receipt.Phrase);
+        var error = await Assert.ThrowsAsync<ReceiptException>(() => database.Run(store => store.ChangeCategoryAsync(id,
+            new() { InstanceId = receipt.InstanceId, Revision = receipt.Revision, Category = ReceiptCategory.Travel }, default), 101));
+        Assert.Equal(409, error.Status);
+    }
+
+    [PostgresFact]
     public async Task OriginalPhotosAreSavedWithItemsAndSharedOnlyWithReceiptParticipants()
     {
         await using var database = await TestDatabase.CreateAsync();
@@ -102,6 +186,7 @@ public sealed partial class PostgresTests
             InstanceId = loaded.InstanceId, Revision = loaded.Revision, Count = 1, Selected = true, AdminMode = true,
         }, receiptId: loaded.Id));
         Assert.Equal(12601, selected.Result.Totals["anya"]);
-        Assert.Equal(new PersonalLine(cheese.Id, "Сыр", "1 порц.", 12601), Assert.Single(ReceiptCalculator.Lines(selected, "anya")));
+        Assert.Equal(new PersonalLine(cheese.Id, "Сыр", "1 порц.", 12601, new(.420m, 1, "кг")),
+            Assert.Single(ReceiptCalculator.Lines(selected, "anya")));
     }
 }

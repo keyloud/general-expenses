@@ -12,6 +12,34 @@ using ZXing.QrCode;
 public sealed class HaikuReceiptTests
 {
     [Fact]
+    public async Task CategoryDoesNotRequireAnotherGatewayCall()
+    {
+        var cases = new (object? Value, ReceiptCategory Expected)[]
+        {
+            ("restaurant", ReceiptCategory.Restaurant), ("retail", ReceiptCategory.Retail), ("bar", ReceiptCategory.Bar),
+            ("travel", ReceiptCategory.Travel), ("home_and_repair", ReceiptCategory.HomeAndRepair),
+            ("entertainment", ReceiptCategory.Entertainment), ("other", ReceiptCategory.Other),
+            ("unknown", ReceiptCategory.Other), (42, ReceiptCategory.Other), (null, ReceiptCategory.Other)
+        };
+        foreach (var (value, expected) in cases)
+        {
+            using var gateway = new Gateway(JsonSerializer.Serialize(new
+            {
+                document_type = "purchase", receiptCategory = value,
+                items = new[] { new { name = "Позиция", quantity = 1, unit = "шт.", unit_price_kopecks = 100, amount_kopecks = 100 } },
+                total_kopecks = 100, subtotal_kopecks = 100, adjustments = Array.Empty<object>()
+            }));
+            var result = await Recognize(gateway, MakePng());
+            Assert.Equal(expected, result.ReceiptCategory);
+            Assert.Equal(100, Assert.Single(result.Items).Amount);
+            Assert.Equal(1, gateway.Calls);
+            var schema = gateway.Payload.GetProperty("response_format").GetProperty("json_schema").GetProperty("schema");
+            Assert.Contains(schema.GetProperty("required").EnumerateArray(), p => p.GetString() == "receiptCategory");
+            Assert.Equal(7, schema.GetProperty("properties").GetProperty("receiptCategory").GetProperty("enum").GetArrayLength());
+        }
+    }
+
+    [Fact]
     public async Task DetectsSummaryDiscountAlreadyAppliedToItem()
     {
         using var gateway = new Gateway("""
@@ -150,10 +178,12 @@ public sealed class HaikuReceiptTests
         public JsonElement Payload { get; private set; }
         public string? Url { get; private set; }
         public string? Scheme { get; private set; }
+        public int Calls { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Url = request.RequestUri?.AbsoluteUri;
+            Calls++;
             Scheme = request.Headers.Authorization?.Scheme;
             Payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
             return new(status)

@@ -6,7 +6,7 @@ public record ReceiptAdjustment(string Label, long? Amount, bool ForItem, bool I
 public record ReceiptRecognitionValidation(long? ItemsTotal, long? Difference, bool ExplainedByAdjustments);
 public record RecognizedReceiptPhoto(RecognizedReceiptItem[] Items, long? Total, bool HasReceiptEvidence,
     ReceiptAdjustment[] Adjustments, ReceiptRecognitionValidation Validation,
-    long? PrintedTotal, long? QrTotal, string[] Warnings, long? Subtotal);
+    long? PrintedTotal, long? QrTotal, string[] Warnings, long? Subtotal, ReceiptCategory ReceiptCategory = ReceiptCategory.Other);
 
 public interface IReceiptRecognizer
 {

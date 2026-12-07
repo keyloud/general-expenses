@@ -104,7 +104,10 @@ public sealed class TelegramChatBot(
                         var store = scope.ServiceProvider.GetRequiredService<ReceiptStore>();
                         var summaries = await store.ReadAdminSettlementFromChat(receiptId, sender.Id, ct);
                         foreach (var summary in summaries)
-                            await SendReply(client, sender.Id, summary, ct);
+                        {
+                            using var reply = await SettlementSender.SendSummary(client, sender.Id, summary, null, ct);
+                            await CheckReply(reply, ct);
+                        }
                         return;
                     }
                     catch (ReceiptException e) { text = e.Message; }
@@ -159,6 +162,11 @@ public sealed class TelegramChatBot(
     {
         object payload = keyboard is null ? new { chat_id = chatId, text } : new { chat_id = chatId, text, reply_markup = keyboard };
         using var sent = await client.PostAsJsonAsync("sendMessage", payload, ct);
+        await CheckReply(sent, ct);
+    }
+
+    private static async Task CheckReply(HttpResponseMessage sent, CancellationToken ct)
+    {
         // Пользователь мог заблокировать бота, пока тот работал с БД.
         if (sent.StatusCode == HttpStatusCode.Forbidden) return;
         if ((int)sent.StatusCode == 429)

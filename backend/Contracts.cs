@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 namespace GeneralExpenses.Api;
 
 // DTO описывают JSON-контракт. Amount — целое число копеек, никогда не float/double.
-public record Participant(string Id, string Name, string Initial, bool Joined = false, bool Finished = false);
+public record Participant(string Id, string Name, string Initial, bool Joined = false, bool Finished = false, bool IsLocal = false);
 // Amount — общая цена строки. В режиме порций Counts хранит количество у каждого участника.
 public record ReceiptItem(string Id, string Name, string Detail, long Amount, int Quantity = 1,
     bool ByPortion = false, Dictionary<string, int>? Counts = null,
@@ -22,6 +22,10 @@ public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
     public bool IsCompleted => Items.Length > 0 && Participants.Length > 0 && Result.Unassigned == 0 && Participants.All(p => p.Finished);
     public bool IsPaid => IsCompleted;
     public bool CanRequestAdminSettlement { get; init; }
+    public ReceiptCategory? Category { get; init; }
+    public ReceiptCategorySource CategorySource { get; init; }
+    public ReceiptCategory? RecognizedCategory { get; init; }
+    public string? Phrase { get; init; }
 }
 /// <summary>
 /// Общие поля запроса на изменение.
@@ -30,6 +34,10 @@ public class ChangeRequest
 {
     [Required] public string? InstanceId { get; init; }
     [Required, Range(0, long.MaxValue)] public long? Revision { get; init; }
+}
+public sealed class LocalParticipantRequest : ChangeRequest
+{
+    [Required, StringLength(100)] public string? Name { get; init; }
 }
 /// <summary>
 /// Запрос на добавление или редактирование блюда
@@ -46,6 +54,13 @@ public sealed class ImportItemsRequest : ChangeRequest
 {
     [Required] public Guid? ImportId { get; init; }
     [Required, MinLength(1), MaxLength(250)] public ImportedItem?[]? Items { get; init; }
+    [EnumDataType(typeof(ReceiptCategory))] public ReceiptCategory? RecognizedCategory { get; init; }
+    public ReceiptCategorySelection? CategorySelection { get; init; }
+}
+public sealed record ReceiptCategorySelection(ReceiptCategory? Category);
+public sealed class ReceiptCategoryRequest : ChangeRequest
+{
+    [EnumDataType(typeof(ReceiptCategory))] public ReceiptCategory? Category { get; init; }
 }
 public sealed record ImportedItem(string? Name, long? Amount, int? Quantity, bool ByPortion,
     decimal? PurchaseQuantity = null, string? PurchaseUnit = null, long? PurchaseUnitAmount = null);
@@ -72,6 +87,7 @@ public record ReceiptSummaryDto(string Id, string Title, DateTimeOffset CreatedA
 {
     public bool IsCompleted { get; init; }
     public bool IsPaid => IsCompleted;
+    public ReceiptCategory? Category { get; init; }
 }
 
 public record ReceiptPhotoDto(string Id, string Name);
@@ -83,5 +99,6 @@ public sealed class CreateReceiptRequest
     [StringLength(100)] public string? PaymentBank { get; init; }
     [StringLength(512)] public string? PaymentUrl { get; init; }
     [StringLength(100)] public string? OwnerName { get; init; }
+    [EnumDataType(typeof(ReceiptCategory))] public ReceiptCategory? Category { get; init; }
     [JsonIgnore] public string[]? Participants { get; init; }
 }

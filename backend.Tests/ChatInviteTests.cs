@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using GeneralExpenses.Api;
 using GeneralExpenses.Api.Auth;
+using GeneralExpenses.Api.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -176,6 +177,113 @@ public sealed partial class PostgresTests
         Assert.Equal(guestCount, replay.Participants.Length);
         Assert.Equal("first_guest", replay.Participants[0].Name);
         Assert.Equal("Гость 113", replay.Participants[^1].Name);
+    }
+
+    [PostgresFact]
+    public async Task OwnerDistributesForLocalParticipantsAndAClaimedSeatKeepsItsPortions()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new UserEntity { Id = 101, Name = "Создатель" }, new UserEntity { Id = 202, Name = "Аня" });
+        await db.SaveChangesAsync();
+        var creation = new CreateReceiptRequest { RequestId = Guid.NewGuid(), Title = "Встреча" };
+        var receipt = await database.Run(store => store.CreateOwnedAsync(creation), 101);
+        var id = receipt.Id;
+        var ownerId = Assert.Single(receipt.Participants).Id;
+        LocalParticipantRequest Local(string name) => new() { Name = name, InstanceId = receipt.InstanceId, Revision = receipt.Revision };
+        receipt = await database.Run(store => store.AddLocalParticipantAsync(id, Local("  Аня  "), default), 101);
+        var anya = Assert.Single(receipt.Participants, person => person.IsLocal);
+        Assert.Equal("Аня", anya.Name);
+        var duplicate = await Assert.ThrowsAsync<ReceiptException>(() =>
+            database.Run(store => store.AddLocalParticipantAsync(id, Local("аНЯ"), default), 101));
+        Assert.Equal("PARTICIPANT_NAME_ALREADY_EXISTS", duplicate.Code);
+        receipt = await database.Run(store => store.AddLocalParticipantAsync(id, Local("Ира"), default), 101);
+        var ira = receipt.Participants.Single(p => p.Name == "Ира").Id;
+        receipt = await database.Run(store => store.AddAsync(new ItemRequest
+        {
+            InstanceId = receipt.InstanceId, Revision = receipt.Revision, Name = "Вода", Amount = 60000, Quantity = 6, ByPortion = true
+        }, receiptId: id), 101);
+        var item = Assert.Single(receipt.Items).Id;
+        Task<ReceiptDto> Allocate(long user, string participant, int count) => database.Run(store => store.SelectAsync(item, participant,
+            new() { InstanceId = receipt.InstanceId, Revision = receipt.Revision, Selected = count > 0, Count = count }, receiptId: id), user);
+        receipt = await Allocate(101, ownerId, 1);
+        receipt = await database.Run(store => store.FinishAsync(id, Version(receipt)), 101);
+        receipt = await Allocate(101, anya.Id, 2);
+        receipt = await Allocate(101, ira, 3);
+        receipt = await database.Run(store => store.ConfirmLocalParticipantAsync(id, anya.Id, Version(receipt), true, default), 101);
+        Assert.True(receipt.Participants.Single(p => p.Id == anya.Id).Finished);
+
+        var invite = await new InvitationStore(db, new TestUser(101)).IssueShared(id, default);
+        var guest = new InvitationStore(db, new TestUser(202));
+        Assert.Equal(new[] { anya.Id, ira }, (await guest.PreviewShared(invite.Token, default)).LocalParticipants.Select(p => p.Id));
+        await guest.AcceptShared(new(invite.Token, null, anya.Id), default);
+        receipt = await database.Run(store => store.ReadAsync(receiptId: id), 202);
+        Assert.Equal(anya.Id, receipt.MyParticipantId);
+        Assert.Equal(3, receipt.Participants.Length);
+        var claimed = receipt.Participants.Single(p => p.Id == anya.Id);
+        Assert.True(claimed.Joined);
+        Assert.False(claimed.IsLocal);
+        Assert.False(claimed.Finished);
+        Assert.Equal(2, receipt.Items[0].Counts![anya.Id]);
+        Assert.Equal(20000, receipt.Result.Totals[anya.Id]);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() => Allocate(101, anya.Id, 1))).Status);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() => Allocate(202, ira, 1))).Status);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() => database.Run(store =>
+            store.ConfirmLocalParticipantAsync(id, anya.Id, Version(receipt), true, default), 101))).Status);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() => database.Run(store =>
+            store.AddLocalParticipantAsync(id, Local("Лена"), default), 202))).Status);
+
+        receipt = await Allocate(202, anya.Id, 1);
+        receipt = await Allocate(101, ira, 4);
+        receipt = await database.Run(store => store.ConfirmLocalParticipantAsync(id, ira, Version(receipt), true, default), 101);
+        receipt = await database.Run(store => store.FinishAsync(id, Version(receipt)), 202);
+        Assert.True(receipt.IsCompleted);
+        Assert.Equal(40000, receipt.Result.Totals[ira]);
+        var messages = await db.Messages.AsNoTracking().Where(message => message.ReceiptId == id).OrderBy(message => message.ChatId).ToArrayAsync();
+        Assert.Equal(new long[] { 101, 202 }, messages.Select(message => message.ChatId));
+        Assert.Equal(10000, SettlementMessages.Read(messages[1].Text).Amount);
+        var replay = await database.Run(store => store.CreateOwnedAsync(creation), 101);
+        Assert.Equal(3, replay.Participants.Length);
+    }
+
+    [PostgresFact]
+    public async Task OneGuestCanClaimALocalSeatAndAnotherCanStillJoinUnderTheirOwnName()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new UserEntity { Id = 101, Name = "Первый", Username = "first_guest" },
+            new UserEntity { Id = 202, Name = "Второй", Username = "second_guest" });
+        await db.SaveChangesAsync();
+        var owner = new TestUser(-1);
+        var store = new ReceiptStore(db, owner);
+        var receipt = await store.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Встреча", Participants = ["Старое именное место"] });
+        receipt = await store.AddLocalParticipantAsync(receipt.Id,
+            new() { InstanceId = receipt.InstanceId, Revision = receipt.Revision, Name = "Подготовленное место" }, default);
+        var seat = Assert.Single(receipt.Participants, p => p.IsLocal);
+        var token = (await new InvitationStore(db, owner).IssueShared(receipt.Id, default)).Token;
+        Assert.Equal(seat.Id, Assert.Single((await new InvitationStore(db, new TestUser(101)).PreviewShared(token, default)).LocalParticipants).Id);
+
+        var claims = await Task.WhenAll(TryClaim(101), TryClaim(202));
+        Assert.Single(claims, result => result is null);
+        Assert.Single(claims, result => result == "LOCAL_PARTICIPANT_UNAVAILABLE");
+        var winner = claims[0] is null ? 101 : 202;
+        var other = winner == 101 ? 202 : 101;
+        await using var fresh = database.Context();
+        Assert.Equal(receipt.Id, (await new InvitationStore(fresh, new TestUser(winner)).AcceptShared(new(token, null, seat.Id), default)).ReceiptId);
+        var guest = new InvitationStore(fresh, new TestUser(other));
+        Assert.Empty((await guest.PreviewShared(token, default)).LocalParticipants);
+        await guest.AcceptShared(new(token, null), default);
+        var joined = await database.Run(s => s.ReadAsync(receiptId: receipt.Id), other);
+        Assert.NotEqual(seat.Id, joined.MyParticipantId);
+        Assert.Equal(other == 101 ? "first_guest" : "second_guest", joined.Participants.Single(p => p.Id == joined.MyParticipantId).Name);
+
+        async Task<string?> TryClaim(long user)
+        {
+            await using var connection = database.Context();
+            try { await new InvitationStore(connection, new TestUser(user)).AcceptShared(new(token, null, seat.Id), default); }
+            catch (ReceiptException error) when (error.Status == 409) { return error.Code; }
+            return null;
+        }
     }
 
     [PostgresFact]
@@ -367,8 +475,10 @@ public sealed partial class PostgresTests
         var message = await db.Messages.SingleAsync();
         Assert.Equal(101, message.ChatId);
         Assert.Null(message.OwnerLink);
-        Assert.Contains("Аня — 600,00", message.Text);
-        Assert.Contains("Рома — 0,00", message.Text);
+        Assert.Equal(SettlementMessages.SummaryFormat, message.ParseMode);
+        var summary = SettlementMessages.ReadSummary(message.Text);
+        Assert.Contains(summary.Sections, section => section.Participant == "Аня" && section.Amount == 60000);
+        Assert.Contains(summary.Sections, section => section.Participant == "Рома" && section.Amount == 0);
         var ownSeat = receipt.Participants[0].Id;
         var guestSeat = receipt.Participants[1].Id;
         var delivery = await admin.ReadAdminDeliveryAsync(receipt.Id, default);
@@ -408,7 +518,10 @@ public sealed partial class PostgresTests
         foreach (var reply in telegram.Replies.Take(2))
         {
             Assert.Equal(101, reply.GetProperty("chat_id").GetInt64());
-            Assert.Equal(message.Text, reply.GetProperty("text").GetString());
+            var html = reply.GetProperty("rich_message").GetProperty("html").GetString();
+            Assert.Equal(SettlementMessages.Render(summary, rich: true), html);
+            Assert.Contains("<h1>600,00 ₽</h1>", html);
+            Assert.Contains("<table bordered striped compact>", html);
             Assert.False(reply.TryGetProperty("reply_markup", out _));
         }
         Assert.Equal(202, telegram.Replies[2].GetProperty("chat_id").GetInt64());
@@ -431,7 +544,7 @@ public sealed partial class PostgresTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
-            if (request.RequestUri!.AbsolutePath.EndsWith("/sendMessage"))
+            if (request.RequestUri!.Segments[^1] is "sendMessage" or "sendRichMessage")
             {
                 Replies.Add(body);
                 return new(HttpStatusCode.OK) { Content = JsonContent.Create(new { ok = true }) };

@@ -7,9 +7,12 @@ using Microsoft.EntityFrameworkCore;
 
 namespace GeneralExpenses.Api;
 
-public record SharedInvitationInfo(string Title, string OwnerName, string SuggestedName, string? JoinedReceiptId);
+public record SharedInvitationInfo(string Title, string OwnerName, string SuggestedName, string? JoinedReceiptId,
+    SharedLocalParticipant[] LocalParticipants);
+public record SharedLocalParticipant(string Id, string Name);
 public record SharedInvitationMessage(string Title, string OwnerName);
 public record SharedInvitationName(string Token, string? Name);
+public record SharedInvitationJoin(string Token, string? Name, string? LocalParticipantId = null);
 public record SharedNameAvailability(bool Available);
 
 public sealed partial class InvitationStore
@@ -69,9 +72,11 @@ public sealed partial class InvitationStore
         var receipt = await FindShared(token).AsNoTracking().Include(r => r.Participants).SingleOrDefaultAsync(ct)
             ?? throw Unavailable();
         if (AlreadyHasAccess(receipt))
-            return new(receipt.Title, "", "", receipt.Id);
+            return new(receipt.Title, "", "", receipt.Id, []);
         EnsureOpen(receipt);
-        return new(receipt.Title, await OwnerName(receipt, ct), await SuggestedName(ct), null);
+        var local = receipt.Participants.Where(p => p.AddedLocally && p.UserId == null).OrderBy(p => p.Position)
+            .Select(p => new SharedLocalParticipant(p.Id, p.Name)).ToArray();
+        return new(receipt.Title, await OwnerName(receipt, ct), await SuggestedName(ct), null, local);
     }
 
     public async Task<SharedNameAvailability> CheckSharedName(SharedInvitationName input, CancellationToken ct)
@@ -81,10 +86,10 @@ public sealed partial class InvitationStore
         if (AlreadyHasAccess(receipt)) return new(true);
         EnsureOpen(receipt);
         var name = ParticipantNames.Resolve(input.Name, await SuggestedName(ct));
-        return new(!HasName(receipt, name));
+        return new(!ParticipantNames.Exists(receipt.Participants.Select(p => p.Name), name));
     }
 
-    public async Task<JoinedReceipt> AcceptShared(SharedInvitationName input, CancellationToken ct)
+    public async Task<JoinedReceipt> AcceptShared(SharedInvitationJoin input, CancellationToken ct)
     {
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         var query = FindShared(input.Token);
@@ -98,19 +103,34 @@ public sealed partial class InvitationStore
         }
 
         EnsureOpen(receipt);
-        var name = ParticipantNames.Resolve(input.Name, await SuggestedName(ct));
-        if (HasName(receipt, name))
-            throw new ReceiptException(409, ParticipantNames.Duplicate, ParticipantNames.DuplicateCode);
-        receipt.Participants.Add(new ParticipantEntity
+        if (input.LocalParticipantId is { } participantId)
         {
-            ReceiptId = id,
-            Id = Guid.NewGuid().ToString(),
-            Name = name,
-            Initial = InitialForName(name),
-            Position = receipt.Participants.Count == 0 ? 0 : receipt.Participants.Max(p => p.Position) + 1,
-            UserId = current.Id,
-            JoinedBySharedLink = true
-        });
+            if (current.Id <= 0) throw new ReceiptException(403, "Примите приглашение из своего Telegram-аккаунта.");
+            var participant = receipt.Participants.SingleOrDefault(p => p.Id == participantId && p.AddedLocally && p.UserId == null)
+                ?? throw new ReceiptException(409, "Это место больше недоступно. Выберите другое место или войдите под своим именем.",
+                    "LOCAL_PARTICIPANT_UNAVAILABLE");
+            participant.UserId = current.Id;
+            participant.JoinedBySharedLink = true;
+            // Сохраняем ID и назначения. Теперь выбор подтверждает подключившийся участник.
+            participant.Finished = false;
+            participant.ConfirmedByAdminId = null;
+        }
+        else
+        {
+            var name = ParticipantNames.Resolve(input.Name, await SuggestedName(ct));
+            if (ParticipantNames.Exists(receipt.Participants.Select(p => p.Name), name))
+                throw new ReceiptException(409, ParticipantNames.Duplicate, ParticipantNames.DuplicateCode);
+            receipt.Participants.Add(new ParticipantEntity
+            {
+                ReceiptId = id,
+                Id = Guid.NewGuid().ToString(),
+                Name = name,
+                Initial = InitialForName(name),
+                Position = receipt.Participants.Select(p => p.Position).DefaultIfEmpty(-1).Max() + 1,
+                UserId = current.Id,
+                JoinedBySharedLink = true
+            });
+        }
         receipt.Revision++;
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
@@ -145,7 +165,4 @@ public sealed partial class InvitationStore
         if (receipt.Participants.Count > 0 && receipt.Participants.All(p => p.Finished))
             throw new ReceiptException(409, "Счёт уже завершён. Присоединиться к нему нельзя.");
     }
-
-    private static bool HasName(ReceiptEntity receipt, string name) =>
-        receipt.Participants.Any(p => string.Equals(ParticipantNames.Key(p.Name), name, StringComparison.OrdinalIgnoreCase));
 }

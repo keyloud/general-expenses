@@ -28,7 +28,7 @@ public sealed class InvitationsController(InvitationStore invites) : ControllerB
 
     [HttpPost("api/invitations/shared/accept")]
     [EnableRateLimiting("receipt-invitations")]
-    public Task<ActionResult<JoinedReceipt>> AcceptShared(SharedInvitationName input, CancellationToken ct) =>
+    public Task<ActionResult<JoinedReceipt>> AcceptShared(SharedInvitationJoin input, CancellationToken ct) =>
         Execute(() => invites.AcceptShared(input, ct));
 
     [HttpPost("api/invitations/shared/share")]

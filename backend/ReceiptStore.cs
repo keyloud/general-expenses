@@ -18,6 +18,9 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     private IQueryable<ReceiptEntity> Visible => db.Receipts.Where(r =>
         r.OwnerUserId == current.Id || r.Participants.Any(p => p.UserId == current.Id));
 
+    private bool CanManageLocal(ReceiptEntity receipt, ParticipantEntity? participant) =>
+        receipt.OwnerUserId == current.Id && participant is { AddedLocally: true, UserId: null };
+
     public Task<bool> CanReadAsync(string receiptId, CancellationToken ct) =>
         Visible.AnyAsync(r => r.Id == receiptId, ct);
 
@@ -30,6 +33,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
             MyParticipantId = entity.Participants.SingleOrDefault(p => p.UserId == userId)?.Id,
             IsOwner = entity.OwnerUserId == userId,
             CanSelectForOthers = current.CanSelectForOthers,
+            Phrase = receipt.Phrase ?? ReceiptCategories.LegacyPhrase(receipt.Id),
             CanRequestAdminSettlement = receipt.IsCompleted && userId > 0 &&
                 entity.Participants.Any(p => p.ConfirmedByAdminId == userId)
         };
@@ -56,9 +60,10 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var entity = await Graph.Where(x => Visible.Any(r => r.Id == x.Id)).SingleOrDefaultAsync(x => x.Id == receiptId, ct) ?? throw new ReceiptException(404, "Счёт не найден.");
         if (selectingFor is null && entity.OwnerUserId != current.Id)
             throw new ReceiptException(403, "Это действие доступно владельцу счёта.");
-        if (selectingFor is not null && !(adminMode && current.CanSelectForOthers) &&
-            !entity.Participants.Any(p => p.UserId == current.Id && p.Id == selectingFor))
-            throw new ReceiptException(403, "Участник может выбирать только свои блюда.");
+        var target = selectingFor is null ? null : entity.Participants.SingleOrDefault(p => p.Id == selectingFor);
+        if (selectingFor is not null && target?.UserId != current.Id && !(adminMode && current.CanSelectForOthers)
+            && !CanManageLocal(entity, target))
+            throw new ReceiptException(403, "Можно выбирать позиции за себя и за свои локальные места.");
         if (import is not null && await db.ReceiptImports.FindAsync([receiptId, import.ImportId], ct) is { } previousImport)
         {
             if (previousImport.PayloadHash != import.PayloadHash)
@@ -68,8 +73,9 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         }
         var before = ReceiptMapping.ToDto(entity);
         if (before.IsCompleted) throw new ReceiptException(409, "Счёт завершён. Итоги зафиксированы.");
-        var actingForParticipant = selectingFor != null && adminMode && current.CanSelectForOthers;
-        if (entity.Participants.Any(p => p.Finished && (actingForParticipant ? p.Id == selectingFor : p.UserId == current.Id)))
+        var selectionConfirmed = selectingFor is null
+            ? entity.Participants.Any(p => p.Finished && p.UserId == current.Id) : target?.Finished == true;
+        if (selectionConfirmed)
             throw new ReceiptException(409, "Выбор уже подтверждён. Участнику нужно нажать «Изменить чек».");
         if (entity.Participants.Count > 0 && entity.Participants.All(p => p.Finished))
             throw new ReceiptException(409, "Чтобы продолжить распределение, снимите подтверждение кнопкой «Изменить чек».");
@@ -93,11 +99,19 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     }
 
     public Task<ReceiptDto> AddAsync(ItemRequest request, CancellationToken ct = default, string receiptId = "demo") => ChangeAsync(s => s.Add(request), ct, receiptId);
+    public Task<ReceiptDto> ChangeCategoryAsync(string receiptId, ReceiptCategoryRequest request, CancellationToken ct)
+    {
+        ValidateCategory(request.Category);
+        return ChangeAsync(state => state.ChangeCategory(request), ct, receiptId);
+    }
+
     public Task<ReceiptDto> ImportAsync(string receiptId, ImportItemsRequest request, CancellationToken ct,
         IReadOnlyList<ReceiptPhotoUpload>? photos = null)
     {
         if (request.ImportId is not Guid id || id == Guid.Empty)
             throw new ReceiptException(400, "Передайте идентификатор импорта.");
+        ValidateCategory(request.RecognizedCategory);
+        ValidateCategory(request.CategorySelection?.Category);
         // Для старых запросов оставляем прежнее представление. Уже сохранённый
         // идентификатор импорта должен пройти идемпотентную проверку после обновления.
         var payload = request.Items?.All(item => item is null or
@@ -109,6 +123,9 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         if (photos is { Count: > 0 })
             hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
                 hash + ":" + string.Join(":", photos.Select(p => p.Id)))));
+        if (request.RecognizedCategory.HasValue || request.CategorySelection is not null)
+            hash = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+                { hash, request.RecognizedCategory, request.CategorySelection })));
         return ChangeAsync(state => state.Import(request), ct, receiptId,
             import: new ReceiptImportEntity { ReceiptId = receiptId, ImportId = id, PayloadHash = hash }, photos: photos);
     }
@@ -187,6 +204,36 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
     public Task<ReceiptDto> ReopenAsync(string receiptId, ChangeRequest version, CancellationToken ct = default) =>
         SetFinishedAsync(receiptId, version, false, ct);
 
+    public async Task<ReceiptDto> AddLocalParticipantAsync(string receiptId, LocalParticipantRequest request, CancellationToken ct)
+    {
+        var name = ParticipantNames.Resolve(request.Name, null);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM receipts WHERE \"Id\" = {receiptId} FOR UPDATE", ct);
+        var entity = await Graph.Where(r => Visible.Any(v => v.Id == r.Id)).SingleOrDefaultAsync(r => r.Id == receiptId, ct)
+            ?? throw new ReceiptException(404, "Счёт не найден.");
+        if (entity.OwnerUserId != current.Id) throw new ReceiptException(403, "Добавлять участников может владелец счёта.");
+        if (entity.InstanceId != request.InstanceId || entity.Revision != request.Revision)
+            throw new ReceiptException(409, "Чек изменился. Обновите его и повторите действие.");
+        if (entity.Participants.Count > 0 && entity.Participants.All(p => p.Finished))
+            throw new ReceiptException(409, "Счёт закрыт для добавления участников.");
+        if (ParticipantNames.Exists(entity.Participants.Select(p => p.Name), name))
+            throw new ReceiptException(409, ParticipantNames.Duplicate, ParticipantNames.DuplicateCode);
+
+        entity.Participants.Add(new ParticipantEntity
+        {
+            ReceiptId = receiptId, Id = Guid.NewGuid().ToString(), Name = name, Initial = InvitationStore.InitialForName(name),
+            Position = entity.Participants.Select(p => p.Position).DefaultIfEmpty(-1).Max() + 1, AddedLocally = true
+        });
+        entity.Revision++;
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        if (updates is not null) await updates.PublishAsync(receiptId);
+        return View(entity);
+    }
+
+    public Task<ReceiptDto> ConfirmLocalParticipantAsync(string receiptId, string participantId, ChangeRequest version,
+        bool finished, CancellationToken ct) => SetFinishedAsync(receiptId, version, finished, ct, participantId: participantId);
+
     public Task<ReceiptDto> AdminConfirmAsync(string receiptId, string? participantId, ChangeRequest version, bool finished, CancellationToken ct = default)
     {
         if (!current.CanSelectForOthers) throw new ReceiptException(403, "Доступно только администратору.");
@@ -200,11 +247,15 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM receipts WHERE \"Id\" = {receiptId} FOR UPDATE", ct);
         var entity = await Graph.Where(r => Visible.Any(v => v.Id == r.Id)).SingleOrDefaultAsync(r => r.Id == receiptId, ct)
             ?? throw new ReceiptException(404, "Счёт не найден.");
-        // Администратор может работать и с местами без привязанного Telegram-аккаунта.
         var targets = entity.Participants.Where(p => asAdmin
-            ? participantId == null || p.Id == participantId : p.UserId == current.Id).ToArray();
-        if (targets.Length == 0) throw asAdmin ? new ReceiptException(404, "Участник не найден.")
-            : new ReceiptException(403, "Для подтверждения займите своё место в счёте.");
+            ? participantId == null || p.Id == participantId
+            : participantId is null ? p.UserId == current.Id : p.Id == participantId && CanManageLocal(entity, p)).ToArray();
+        if (targets.Length == 0)
+        {
+            if (asAdmin) throw new ReceiptException(404, "Участник не найден.");
+            throw new ReceiptException(403, participantId is null ? "Для подтверждения займите своё место в счёте."
+                : "Владелец может подтверждать выбор только за свободное локальное место.");
+        }
         var before = View(entity);
         if (!finished && before.IsCompleted) throw new ReceiptException(409, "Счёт завершён. Итоги зафиксированы.");
         var changed = targets.Any(p => p.Finished != finished);
@@ -215,15 +266,17 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
                 throw new ReceiptException(409, "Чек изменился. Проверьте актуальные суммы и повторите действие.");
             if (finished && before.Result.Unassigned > 0 && entity.Participants.All(p => p.Finished || targets.Contains(p)))
                 throw new ReceiptException(409, "Перед последним подтверждением распределите остаток.");
+            var adminAction = asAdmin && (participantId is null || targets[0].UserId != current.Id);
             foreach (var person in targets.Where(p => p.Finished != finished))
             {
                 person.Finished = finished;
-                person.ConfirmedByAdminId = finished && asAdmin ? current.Id : null;
+                person.ConfirmedByAdminId = finished && adminAction ? current.Id : null;
             }
             entity.Revision++;
             // Последнее подтверждение и очередь сообщений фиксируем под одной блокировкой.
             var after = View(entity);
-            if (after.IsCompleted) await QueueSettlement(entity, after, asAdmin ? current.Id : null, ct);
+            if (after.IsCompleted)
+                await QueueSettlement(entity, after, adminAction ? current.Id : null, asAdmin && participantId is null, ct);
             await db.SaveChangesAsync(ct);
         }
         await tx.CommitAsync(ct);
@@ -231,33 +284,36 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return View(entity);
     }
 
-    private async Task QueueSettlement(ReceiptEntity entity, ReceiptDto receipt, long? completedByAdmin, CancellationToken ct)
+    private async Task QueueSettlement(ReceiptEntity entity, ReceiptDto receipt, long? completedByAdmin,
+        bool finishedForEveryone, CancellationToken ct)
     {
         var owner = await db.Users.AsNoTracking().SingleAsync(u => u.Id == entity.OwnerUserId, ct);
         var link = owner.Id <= 0 ? null : string.IsNullOrWhiteSpace(owner.Username)
             ? $"tg://user?id={owner.Id}" : $"https://t.me/{owner.Username}";
         var people = entity.Participants.OrderBy(p => p.Position).ToArray();
-        var summaries = people.Where(p => p.ConfirmedByAdminId > 0).GroupBy(p => p.ConfirmedByAdminId!.Value);
-        var summaryRecipients = new HashSet<long>();
+        var summaryRecipients = finishedForEveryone
+            ? completedByAdmin is > 0 ? new HashSet<long> { completedByAdmin.Value } : []
+            : people.Where(p => p.ConfirmedByAdminId > 0).Select(p => p.ConfirmedByAdminId!.Value).ToHashSet();
         var messages = new List<ReceiptMessage>();
-        foreach (var group in summaries)
+        foreach (var recipient in summaryRecipients)
         {
-            summaryRecipients.Add(group.Key);
-            var texts = group.Key == completedByAdmin
+            var summary = recipient == completedByAdmin
                 ? SettlementMessages.ForAdmin(receipt, people.Select(p => p.Id).ToArray())
-                : AdminSettlement(people, receipt, group.Key);
-            foreach (var text in texts)
-                messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = group.Key,
-                    Text = text, OwnerLink = group.Key == owner.Id ? null : link, NextAttempt = DateTimeOffset.UtcNow });
+                : AdminSettlement(people, receipt, recipient);
+            foreach (var part in summary)
+                messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = recipient,
+                    Text = SettlementMessages.Save(part), ParseMode = SettlementMessages.SummaryFormat,
+                    OwnerLink = recipient == owner.Id ? null : link, NextAttempt = DateTimeOffset.UtcNow });
         }
-        foreach (var person in people.Where(p => p.UserId > 0 && !summaryRecipients.Contains(p.UserId.Value)))
+        foreach (var person in people.Where(p => !finishedForEveryone && p.UserId > 0 && !summaryRecipients.Contains(p.UserId.Value)))
         {
             var isOwner = person.UserId == owner.Id;
             var canPay = !isOwner && receipt.Result.Totals[person.Id] > 0;
-            foreach (var text in SettlementMessages.For(receipt, person.Id, isOwner, owner.Name,
+            foreach (var message in SettlementMessages.For(receipt, person.Id, isOwner, owner.Name,
                 canPay ? entity.PaymentPhone : null, canPay ? entity.PaymentBank : null, canPay && entity.PaymentUrl != null))
                 messages.Add(new ReceiptMessage { ReceiptId = entity.Id, ChatId = person.UserId!.Value,
-                    Text = text, OwnerLink = link, ParseMode = "HTML", PaymentUrl = canPay ? entity.PaymentUrl : null,
+                    Text = SettlementMessages.Save(message), OwnerLink = link, ParseMode = SettlementMessages.PersonalFormat,
+                    PaymentUrl = canPay ? entity.PaymentUrl : null,
                     NextAttempt = DateTimeOffset.UtcNow });
         }
         db.Messages.AddRange(messages);
@@ -294,7 +350,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return new(people.ToDictionary(p => p.Id, p => Status(p.UserId)), separateSummary ? Status(current.Id) : null);
     }
 
-    public async Task<string[]> ReadAdminSettlementFromChat(string receiptId, long chatUserId, CancellationToken ct)
+    public async Task<SettlementMessages.Summary[]> ReadAdminSettlementFromChat(string receiptId, long chatUserId, CancellationToken ct)
     {
         var entity = await Graph.AsNoTracking().SingleOrDefaultAsync(r => r.Id == receiptId &&
             r.Participants.Any(p => p.ConfirmedByAdminId == chatUserId), ct)
@@ -304,7 +360,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         return AdminSettlement(entity.Participants, receipt, chatUserId).ToArray();
     }
 
-    private static IEnumerable<string> AdminSettlement(IEnumerable<ParticipantEntity> people, ReceiptDto receipt, long adminId) =>
+    private static IEnumerable<SettlementMessages.Summary> AdminSettlement(IEnumerable<ParticipantEntity> people, ReceiptDto receipt, long adminId) =>
         SettlementMessages.ForAdmin(receipt, people.Where(p => (p.ConfirmedByAdminId ?? p.UserId) == adminId)
             .Select(p => p.Id).ToArray());
 
@@ -320,7 +376,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var changed = person.UserId != current.Id;
         if (changed)
         {
-            if (person.Finished || person.UserId.HasValue || entity.Participants.Any(p => p.UserId == current.Id))
+            if (person.AddedLocally || person.Finished || person.UserId.HasValue || entity.Participants.Any(p => p.UserId == current.Id))
                 throw new ReceiptException(409, "Место уже закреплено. Обновите чек.");
             person.UserId = current.Id;
             person.InviteHash = null;
@@ -346,7 +402,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
                     select new ReceiptSummaryDto(x.Id, x.Title, x.CreatedAt, x.Participants.Count,
                         x.Items.Count, x.Items.Sum(i => i.Amount), x.OwnerUserId == current.Id, x.InstanceId, x.Revision)
                     {
-                        IsCompleted = completed
+                        IsCompleted = completed, Category = x.Category
                     };
         return cards.ToArrayAsync(ct);
     }
@@ -385,6 +441,7 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
 
     private async Task<ReceiptDto> Create(CreateReceiptRequest request, bool bindOwner, CancellationToken ct)
     {
+        ValidateCategory(request.Category);
         var title = request.Title?.Trim();
         var rawPhone = string.IsNullOrWhiteSpace(request.PaymentPhone) ? null : request.PaymentPhone.Trim();
         var phone = NormalizePaymentPhone(rawPhone);
@@ -415,12 +472,14 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         if (existing is not null)
         {
             if (existing.OwnerUserId != current.Id) throw new ReceiptException(404, "Счёт не найден.");
-            var sameNames = existing.Participants.Where(p => !p.JoinedBySharedLink)
+            var sameNames = existing.Participants.Where(p => !p.JoinedBySharedLink && !p.AddedLocally)
                 .OrderBy(x => x.Position).Select(x => x.Name).SequenceEqual(names);
             // Повтор запроса может относиться к счёту со старым форматом реквизитов.
             var samePhone = existing.PaymentPhone == rawPhone ||
                 (phone is not null && NormalizePaymentPhone(existing.PaymentPhone) == phone);
-            if (existing.Title != title || !sameNames || !samePhone || existing.PaymentBank != bank || existing.PaymentUrl != paymentUrl) throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
+            if (existing.Title != title || !sameNames || !samePhone || existing.PaymentBank != bank ||
+                existing.PaymentUrl != paymentUrl || existing.CreatedCategory != request.Category)
+                throw new ReceiptException(409, "Этот запрос уже создал другой счёт. Обновите список.");
             await transaction.CommitAsync(ct);
             return View(existing);
         }
@@ -431,8 +490,14 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         var people = names.Select(name => new Participant(Guid.NewGuid().ToString(), name,
             InvitationStore.InitialForName(name))).ToArray();
         var snapshot = new ReceiptDto(people, [], [], ReceiptCalculator.Calculate([], new Dictionary<string, string[]>(), people),
-            0, Guid.NewGuid().ToString(), id, title, DateTimeOffset.UtcNow);
+            0, Guid.NewGuid().ToString(), id, title, DateTimeOffset.UtcNow)
+        {
+            Category = request.Category,
+            CategorySource = request.Category.HasValue ? ReceiptCategorySource.Manual : ReceiptCategorySource.Automatic,
+            Phrase = ReceiptCategories.Phrase(id, request.Category)
+        };
         var entity = ReceiptMapping.Create(snapshot);
+        entity.CreatedCategory = request.Category;
         entity.OwnerUserId = current.Id;
         entity.SharedInviteToken = InvitationStore.NewSharedToken();
         if (bindOwner) entity.Participants[0].UserId = current.Id;
@@ -443,6 +508,12 @@ public sealed class ReceiptStore(ExpensesDbContext db, ICurrentUser current, Rec
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
         return View(entity);
+    }
+
+    private static void ValidateCategory(ReceiptCategory? category)
+    {
+        if (category is { } value && !Enum.IsDefined(value))
+            throw new ReceiptException(400, "Выберите категорию из списка.");
     }
 
     private static string? NormalizePaymentPhone(string? phone)

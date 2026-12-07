@@ -11,6 +11,12 @@ public sealed class ReceiptController(ReceiptStore store) : ControllerBase
         Execute(() => store.FinishAsync(receiptId, version, HttpContext.RequestAborted));
     [HttpPost("reopen")] public Task<ActionResult<ReceiptDto>> Reopen(string receiptId, ChangeRequest version) =>
         Execute(() => store.ReopenAsync(receiptId, version, HttpContext.RequestAborted));
+    [HttpPost("participants/local")] public Task<ActionResult<ReceiptDto>> AddLocalParticipant(string receiptId, LocalParticipantRequest request, CancellationToken ct) =>
+        Execute(() => store.AddLocalParticipantAsync(receiptId, request, ct));
+    [HttpPost("participants/local/{personId}/finish")] public Task<ActionResult<ReceiptDto>> FinishLocalParticipant(string receiptId, string personId, ChangeRequest version, CancellationToken ct) =>
+        Execute(() => store.ConfirmLocalParticipantAsync(receiptId, personId, version, true, ct));
+    [HttpPost("participants/local/{personId}/reopen")] public Task<ActionResult<ReceiptDto>> ReopenLocalParticipant(string receiptId, string personId, ChangeRequest version, CancellationToken ct) =>
+        Execute(() => store.ConfirmLocalParticipantAsync(receiptId, personId, version, false, ct));
     [HttpPost("admin/participants/{personId}/finish")] public Task<ActionResult<ReceiptDto>> AdminFinish(string receiptId, string personId, ChangeRequest version) =>
         Execute(() => store.AdminConfirmAsync(receiptId, personId, version, true, HttpContext.RequestAborted));
     [HttpPost("admin/participants/{personId}/reopen")] public Task<ActionResult<ReceiptDto>> AdminReopen(string receiptId, string personId, ChangeRequest version) =>
@@ -22,6 +28,8 @@ public sealed class ReceiptController(ReceiptStore store) : ControllerBase
     [HttpPut("me/{personId}")] public Task<ActionResult<ReceiptDto>> IdentifyOwner(string receiptId, string personId) =>
         Execute(() => store.IdentifyOwnerAsync(receiptId, personId, HttpContext.RequestAborted));
     [HttpPost("items")] public Task<ActionResult<ReceiptDto>> Add(string receiptId, ItemRequest request) => Execute(() => store.AddAsync(request, HttpContext.RequestAborted, receiptId));
+    [HttpPut("category")] public Task<ActionResult<ReceiptDto>> ChangeCategory(string receiptId, ReceiptCategoryRequest request, CancellationToken ct) =>
+        Execute(() => store.ChangeCategoryAsync(receiptId, request, ct));
     [HttpPost("items/import")] public Task<ActionResult<ReceiptDto>> Import(string receiptId, ImportItemsRequest request, CancellationToken ct) =>
         Execute(() => store.ImportAsync(receiptId, request, ct));
     [HttpPut("items/{id}")] public Task<ActionResult<ReceiptDto>> Edit(string receiptId, string id, ItemRequest request) => Execute(() => store.EditAsync(id, request, HttpContext.RequestAborted, receiptId));

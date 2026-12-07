@@ -66,6 +66,7 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
         return user is null ? Unauthorized() : Ok(new
         {
             id = user.Id.ToString(), user.Name, user.Username, isLocal = user.Id == -1,
+            canSelectForOthers = CurrentUser.HasAdminAccess(configuration, user.Id),
             writeAccess = user.WriteAccess.ToString().ToLowerInvariant(), startParam
         });
     }

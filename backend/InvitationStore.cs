@@ -30,6 +30,7 @@ public sealed partial class InvitationStore(ExpensesDbContext db, ICurrentUser c
             ?? throw new ReceiptException(404, "Счёт не найден.");
         var person = receipt.Participants.SingleOrDefault(p => p.Id == personId)
             ?? throw new ReceiptException(404, "Участник не найден.");
+        if (person.AddedLocally) throw new ReceiptException(409, "Локальное место можно занять по общей ссылке счёта.");
         if (person.Finished || person.UserId.HasValue) throw new ReceiptException(409, "Место уже занято или подтверждено.");
 
         // В БД остаётся только хеш. Выпуск новой ссылки сразу отменяет предыдущую.

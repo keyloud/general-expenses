@@ -46,16 +46,21 @@ public sealed class SettlementSender(IServiceScopeFactory scopes, IHttpClientFac
             """).ToListAsync(ct);
         var msg = rows.SingleOrDefault();
         if (msg is null) return false;
+        var personal = msg.ParseMode == SettlementMessages.PersonalFormat ? SettlementMessages.Read(msg.Text) : null;
+        var summary = msg.ParseMode == SettlementMessages.SummaryFormat ? SettlementMessages.ReadSummary(msg.Text) : null;
         var buttons = new List<object[]>();
-        if (msg.PaymentUrl != null) buttons.Add([new { text = "Перевести", url = msg.PaymentUrl }]);
+        if (msg.PaymentUrl != null) buttons.Add([new { text = "Перевести", url = msg.PaymentUrl, style = "success" }]);
+        if (personal?.Payment?.Phone is { } phone)
+            buttons.Add([new { text = "Скопировать номер", copy_text = new { text = phone } }]);
+        if (personal is { IsOwnShare: false, Amount: > 0 })
+            buttons.Add([new { text = "Скопировать сумму", copy_text = new { text = SettlementMessages.TransferAmount(personal.Amount) } }]);
         if (msg.OwnerLink != null) buttons.Add([new { text = "Написать создателю счёта", url = msg.OwnerLink }]);
         var keyboard = buttons.Count == 0 ? null : new { inline_keyboard = buttons };
         var attemptedAt = DateTimeOffset.UtcNow;
         bool? sent = null;
         try
         {
-            using var response = await client.PostAsJsonAsync("sendMessage", new {
-                chat_id = msg.ChatId, text = msg.Text, parse_mode = msg.ParseMode, reply_markup = keyboard }, TelegramJson, ct);
+            using var response = await Send(client, msg, personal, summary, keyboard, ct);
             if (response.IsSuccessStatusCode)
             {
                 await TelegramUsers.ObserveWriteAccessAsync(db, msg.ChatId, TelegramWriteAccess.Allowed, attemptedAt, ct);
@@ -70,10 +75,18 @@ public sealed class SettlementSender(IServiceScopeFactory scopes, IHttpClientFac
                     await TelegramUsers.ObserveWriteAccessAsync(db, msg.ChatId, TelegramWriteAccess.Unavailable, attemptedAt, ct);
                 }
                 else if (response.StatusCode == HttpStatusCode.BadRequest && msg.PaymentUrl != null)
+                {
                     msg.PaymentUrl = null;
+                    if (personal?.Payment is { } payment)
+                        msg.Text = SettlementMessages.Save(personal with { Payment = payment with { HasLink = false } });
+                }
                 else if (response.StatusCode == HttpStatusCode.BadRequest && msg.OwnerLink != null)
                 {
-                    msg.Text += "\nСоздатель счёта: " + (msg.ParseMode == "HTML" ? WebUtility.HtmlEncode(msg.OwnerLink) : msg.OwnerLink);
+                    if (personal != null)
+                        msg.Text = SettlementMessages.Save(personal with { ContactLink = msg.OwnerLink });
+                    else if (summary != null)
+                        msg.Text = SettlementMessages.Save(summary with { ContactLink = msg.OwnerLink });
+                    else msg.Text += "\nСоздатель счёта: " + (msg.ParseMode == "HTML" ? WebUtility.HtmlEncode(msg.OwnerLink) : msg.OwnerLink);
                     msg.OwnerLink = null;
                 }
                 else if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden)
@@ -100,6 +113,39 @@ public sealed class SettlementSender(IServiceScopeFactory scopes, IHttpClientFac
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
         return true;
+    }
+
+    private static Task<HttpResponseMessage> Send(HttpClient client, ReceiptMessage message,
+        SettlementMessages.Personal? personal, SettlementMessages.Summary? summary, object? keyboard, CancellationToken ct)
+    {
+        if (personal is not null)
+            return SendFormatted(client, message.ChatId, SettlementMessages.Render(personal, rich: true),
+                () => SettlementMessages.Render(personal, rich: false), keyboard, ct);
+        if (summary is not null) return SendSummary(client, message.ChatId, summary, keyboard, ct);
+        return client.PostAsJsonAsync("sendMessage", new {
+            chat_id = message.ChatId,
+            text = message.Text,
+            parse_mode = message.ParseMode,
+            reply_markup = keyboard }, TelegramJson, ct);
+    }
+
+    internal static Task<HttpResponseMessage> SendSummary(HttpClient client, long chatId,
+        SettlementMessages.Summary summary, object? keyboard, CancellationToken ct) =>
+        SendFormatted(client, chatId, SettlementMessages.Render(summary, rich: true),
+            () => SettlementMessages.Render(summary, rich: false), keyboard, ct);
+
+    private static async Task<HttpResponseMessage> SendFormatted(HttpClient client, long chatId, string html,
+        Func<string> fallback, object? keyboard, CancellationToken ct)
+    {
+        var response = await client.PostAsJsonAsync("sendRichMessage", new {
+            chat_id = chatId, rich_message = new { html, skip_entity_detection = true }, reply_markup = keyboard }, TelegramJson, ct);
+        // После таймаута или временной ошибки не меняем формат: Telegram мог принять сообщение.
+        if (response.StatusCode is not (HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented)
+            && (response.StatusCode != HttpStatusCode.BadRequest ||
+                IsChatUnavailable(response.StatusCode, (await ReadError(response, ct)).Description))) return response;
+        response.Dispose();
+        return await client.PostAsJsonAsync("sendMessage", new {
+            chat_id = chatId, text = fallback(), parse_mode = "HTML", reply_markup = keyboard }, TelegramJson, ct);
     }
 
     private static bool IsChatUnavailable(HttpStatusCode status, string? description) =>

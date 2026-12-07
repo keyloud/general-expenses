@@ -11,7 +11,7 @@ using Xunit;
 public sealed partial class PostgresTests
 {
     [PostgresFact]
-    public async Task AdminFinishingForAllReceivesFullSettlementAndLinkedGuestsReceivePersonalTotals()
+    public async Task AdminFinishingForAllSendsTheFullSettlementOnlyToTheAdmin()
     {
         await using var database = await TestDatabase.CreateAsync();
         await using var db = database.Context();
@@ -61,32 +61,32 @@ public sealed partial class PostgresTests
         await AsAdmin(s => s.AdminConfirmAsync(id, null, Version(before), true));
         Assert.Equal(409, (await Assert.ThrowsAsync<ReceiptException>(() => AsAdmin(s =>
             s.AdminConfirmAsync(id, people[1].Id, Version(receipt), false)))).Status);
-        var message = await db.Messages.AsNoTracking().SingleAsync(m => m.ChatId == 101);
-        Assert.Contains("К оплате: 500,00", (await db.Messages.SingleAsync(m => m.ChatId == 202)).Text);
+        var message = await db.Messages.AsNoTracking().SingleAsync();
         Assert.Equal(101, message.ChatId);
-        Assert.Contains("Автор — 0,00", message.Text);
-        Assert.Contains("Борис — 500,00", message.Text);
-        Assert.Contains("Пиво · 1/1 части", message.Text);
-        Assert.Contains("Вика — 0,00", message.Text);
-        Assert.Contains("Ира — 150,00", message.Text);
-        Assert.Contains("Итого по участникам: 650,00", message.Text);
+        Assert.Equal(SettlementMessages.SummaryFormat, message.ParseMode);
+        var storedSummary = SettlementMessages.ReadSummary(message.Text);
+        Assert.Equal(new[] { "Автор", "Борис", "Вика", "Ира" }, storedSummary.Sections.Select(section => section.Participant));
+        Assert.Equal(new long[] { 0, 50000, 0, 15000 }, storedSummary.Sections.Select(section => section.Amount));
+        Assert.Equal("Пиво", Assert.Single(storedSummary.Sections[1].Positions).Name);
+        Assert.Equal(65000, storedSummary.Amount);
 
-        var network = new FakeSettlementTelegram();
+        var network = new FakeSettlementTelegram(supportsRich: true);
         await DeliverSettlements(db, network);
         Assert.True((await store.ReadAsync(receiptId: id)).IsPaid);
-        Assert.Equal(new long[] { 101, 202, 303 }, network.Messages.Keys.Order());
-        var personal = network.Messages[202];
-        Assert.Contains("К оплате: 500,00", personal.GetProperty("text").GetString());
-        Assert.DoesNotContain("Вика", personal.GetProperty("text").GetString());
-        Assert.Equal("HTML", personal.GetProperty("parse_mode").GetString());
-        Assert.Contains("К оплате: 150,00", network.Messages[303].GetProperty("text").GetString());
-        var summary = network.Messages[101];
-        Assert.Contains("Итого по участникам", summary.GetProperty("text").GetString());
-        Assert.False(summary.TryGetProperty("parse_mode", out _));
-        Assert.False(summary.TryGetProperty("reply_markup", out _));
+        var summary = Assert.Single(network.Messages);
+        Assert.Equal(101, summary.Key);
+        Assert.Equal(1, network.RichAttempts);
+        var html = summary.Value.GetProperty("rich_message").GetProperty("html").GetString();
+        Assert.Contains("Итого по участникам", html);
+        Assert.Contains("<h1>650,00 ₽</h1>", html);
+        Assert.Contains("<table bordered striped compact>", html);
+        Assert.Contains("Ира — 150,00 ₽", html);
+        Assert.False(summary.Value.TryGetProperty("reply_markup", out _));
+        Assert.Equal(101, (await db.Deliveries.AsNoTracking().SingleAsync()).ChatId);
         var delivery = await new ReceiptStore(db, new TestUser(101, true)).ReadAdminDeliveryAsync(id, default);
         Assert.Equal(new ReceiptDeliveryStatus("sent", IsSummary: true), delivery.Participants[people[0].Id]);
-        Assert.Equal(new ReceiptDeliveryStatus("sent"), delivery.Participants[people[1].Id]);
+        Assert.Equal(new ReceiptDeliveryStatus("unknown"), delivery.Participants[people[1].Id]);
+        Assert.Equal(new ReceiptDeliveryStatus("unknown"), delivery.Participants[people[3].Id]);
         Assert.Equal("unlinked", delivery.Participants[people[2].Id].Status);
     }
 
@@ -111,9 +111,37 @@ public sealed partial class PostgresTests
         receipt = await database.Run(s => s.FinishAsync(id, Version(receipt)), 202);
         Assert.True(receipt.IsCompleted);
         var messages = await db.Messages.AsNoTracking().ToDictionaryAsync(m => m.ChatId);
-        Assert.Contains("Ира — 400,00", messages[101].Text);
-        Assert.DoesNotContain("Аня", messages[101].Text);
-        Assert.Contains("К оплате: 0,00", messages[202].Text);
+        var summary = SettlementMessages.ReadSummary(messages[101].Text);
+        Assert.Equal(40000, summary.Amount);
+        Assert.Equal("Ира", Assert.Single(summary.Sections).Participant);
+        var personal = SettlementMessages.Read(messages[202].Text);
+        Assert.Equal(0, personal.Amount);
+        Assert.Equal(0, personal.PositionCount);
+        Assert.Null(personal.Payment);
+    }
+
+    [PostgresFact]
+    public async Task AdminConfirmingTheirOwnSeatReceivesAPersonalSettlement()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.Add(new UserEntity { Id = 101, Name = "Админ" });
+        await db.SaveChangesAsync();
+        var admin = new ReceiptStore(db, new TestUser(101, true));
+        var receipt = await admin.CreateOwnedAsync(new() { RequestId = Guid.NewGuid(), Title = "Свой счёт" });
+        var person = Assert.Single(receipt.Participants);
+        receipt = await admin.AddAsync(Item(receipt, "Чай", 15000), receiptId: receipt.Id);
+        receipt = await admin.SelectAsync(receipt.Items[0].Id, person.Id, Select(receipt), receiptId: receipt.Id);
+        receipt = await admin.AdminConfirmAsync(receipt.Id, person.Id, Version(receipt), true);
+
+        Assert.True(receipt.IsCompleted);
+        Assert.False(receipt.CanRequestAdminSettlement);
+        var message = await db.Messages.AsNoTracking().SingleAsync();
+        Assert.Equal(SettlementMessages.PersonalFormat, message.ParseMode);
+        var personal = SettlementMessages.Read(message.Text);
+        Assert.True(personal.IsOwnShare);
+        Assert.Equal(15000, personal.Amount);
+        Assert.Null(personal.Payment);
     }
 
     [PostgresFact]
@@ -187,27 +215,34 @@ public sealed partial class PostgresTests
         Assert.Equal(60000, final.Result.Totals[b]);
         var messages = await db.Messages.AsNoTracking().OrderBy(m => m.ChatId).ToArrayAsync();
         Assert.Equal(2, messages.Length);
-        Assert.Contains("Пиво · 2 шт.", messages[0].Text);
-        Assert.Contains("Пицца · 1/2 порции", messages[0].Text);
-        Assert.Contains("Ваша доля: 900,01", messages[0].Text);
-        Assert.Contains("К оплате: 600,00", messages[1].Text);
-        Assert.Contains("Бар &lt;&amp;&gt;", messages[1].Text);
-        Assert.Contains("<code>+79991234567</code>", messages[1].Text);
-        Assert.Contains("А &amp; Б", messages[1].Text);
+        var ownerText = WebUtility.HtmlDecode(SettlementMessages.Render(SettlementMessages.Read(messages[0].Text), rich: false));
+        Assert.Contains("Пиво · 2 порц.", ownerText);
+        Assert.Contains("Пицца · ½ доли", ownerText);
+        Assert.Contains("Ваша доля\n<b>900,01 ₽</b>", ownerText);
         Assert.Equal("https://pay.example/receipt", messages[1].PaymentUrl);
         Assert.Equal("https://t.me/owner", messages[1].OwnerLink);
 
-        var network = new FakeSettlementTelegram();
+        var network = new FakeSettlementTelegram(supportsRich: true);
         await DeliverSettlements(db, network);
         Assert.Equal(new long[] { 101, 202 }, network.Messages.Keys.Order());
         foreach (var payload in network.Messages.Values)
         {
-            Assert.Equal("HTML", payload.GetProperty("parse_mode").GetString());
+            Assert.False(payload.TryGetProperty("parse_mode", out _));
             var rows = payload.GetProperty("reply_markup").GetProperty("inline_keyboard").EnumerateArray().ToArray();
             Assert.Equal("https://t.me/owner", rows[^1][0].GetProperty("url").GetString());
         }
-        Assert.Equal("https://pay.example/receipt", network.Messages[202].GetProperty("reply_markup")
-            .GetProperty("inline_keyboard")[0][0].GetProperty("url").GetString());
+        var guestMessage = network.Messages[202];
+        var guestHtml = guestMessage.GetProperty("rich_message").GetProperty("html").GetString();
+        Assert.Contains("<h2>Бар &lt;&amp;&gt;</h2>", guestHtml);
+        Assert.Contains("<h1>600,00 ₽</h1>", guestHtml);
+        Assert.Contains("<code>+79991234567</code>", guestHtml);
+        Assert.Contains("А &amp; Б", guestHtml);
+        var guestButtons = guestMessage.GetProperty("reply_markup").GetProperty("inline_keyboard");
+        Assert.Equal("https://pay.example/receipt", guestButtons[0][0].GetProperty("url").GetString());
+        Assert.Equal("success", guestButtons[0][0].GetProperty("style").GetString());
+        Assert.Equal("+79991234567", guestButtons[1][0].GetProperty("copy_text").GetProperty("text").GetString());
+        Assert.Equal("600,00", guestButtons[2][0].GetProperty("copy_text").GetProperty("text").GetString());
+        Assert.Equal(1, network.Messages[101].GetProperty("reply_markup").GetProperty("inline_keyboard").GetArrayLength());
         Assert.Empty(await db.Messages.ToArrayAsync());
         var admin = new ReceiptStore(db, new TestUser(101, true));
         var delivery = await admin.ReadAdminDeliveryAsync(id, default);
@@ -231,12 +266,19 @@ public sealed partial class PostgresTests
         while (await worker.DeliverNext(db, client, default)) { }
     }
 
-    private sealed class FakeSettlementTelegram : HttpMessageHandler
+    private sealed class FakeSettlementTelegram(bool supportsRich = false) : HttpMessageHandler
     {
         public Dictionary<long, JsonElement> Messages { get; } = [];
+        public int RichAttempts { get; private set; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            Assert.Equal("/sendMessage", request.RequestUri!.AbsolutePath);
+            var method = request.RequestUri!.AbsolutePath;
+            if (method == "/sendRichMessage")
+            {
+                RichAttempts++;
+                if (!supportsRich) return new HttpResponseMessage(HttpStatusCode.NotFound);
+            }
+            else Assert.Equal("/sendMessage", method);
             var payload = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
             Messages.Add(payload.GetProperty("chat_id").GetInt64(), payload);
             return new HttpResponseMessage(HttpStatusCode.OK);

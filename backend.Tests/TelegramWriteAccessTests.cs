@@ -82,7 +82,9 @@ public sealed partial class PostgresTests
     {
         await using var database = await TestDatabase.CreateAsync();
         await using var db = database.Context();
-        db.Messages.Add(new ReceiptMessage { ReceiptId = "demo", ChatId = 101, Text = "Итог", NextAttempt = DateTimeOffset.UtcNow });
+        var snapshot = new SettlementMessages.Personal("Ужин", "Аня", 0, false, 0, [], null);
+        db.Messages.Add(new ReceiptMessage { ReceiptId = "demo", ChatId = 101, Text = SettlementMessages.Save(snapshot),
+            ParseMode = SettlementMessages.PersonalFormat, NextAttempt = DateTimeOffset.UtcNow });
         await db.SaveChangesAsync();
         var network = new LimitedTelegram();
         using var client = new HttpClient(network) { BaseAddress = new Uri("https://test.invalid/") };
@@ -93,13 +95,19 @@ public sealed partial class PostgresTests
         Assert.True(await worker.DeliverNext(db, client, default));
         Assert.True((await db.Messages.AsNoTracking().SingleAsync()).NextAttempt >= start.AddSeconds(25));
         Assert.False(await worker.DeliverNext(db, client, default));
+        Assert.Equal(new[] { "/sendRichMessage" }, network.Methods);
     }
 
     private sealed class LimitedTelegram : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        public List<string> Methods { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Methods.Add(request.RequestUri!.AbsolutePath);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
                 { Content = JsonContent.Create(new { ok = false, parameters = new { retry_after = 25 } }) });
+        }
     }
 
     private sealed class PermissionTransport : HttpMessageHandler

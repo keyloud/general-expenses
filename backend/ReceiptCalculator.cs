@@ -1,6 +1,7 @@
 namespace GeneralExpenses.Api;
 
-public sealed record PersonalLine(string ItemId, string Name, string Share, long Amount);
+public sealed record PersonalQuantity(decimal Numerator, int Divisor, string? Unit);
+public sealed record PersonalLine(string ItemId, string Name, string Share, long Amount, PersonalQuantity? Quantity);
 
 public static class ReceiptCalculator
 {
@@ -18,8 +19,18 @@ public static class ReceiptCalculator
             var portionUnit = item.PurchaseQuantity is decimal purchase && purchase != decimal.Truncate(purchase)
                 ? "порц." : "шт.";
             var share = item.ByPortion ? $"{count} {portionUnit}" : $"1/{owners.Length} части";
-            yield return (id, new(item.Id, item.Name, share, amount));
+            var quantity = PersonalMeasure(item, count, owners.Length);
+            yield return (id, new(item.Id, item.Name, share, amount, quantity));
         }
+    }
+
+    private static PersonalQuantity? PersonalMeasure(ReceiptItem item, int count, int owners)
+    {
+        if (item.PurchaseQuantity is { } purchase)
+            return item.ByPortion ? new(purchase * count, item.Quantity, item.PurchaseUnit) : new(purchase, owners, item.PurchaseUnit);
+        if (!item.IsImported && item.ByPortion) return new(count, 1, "порц.");
+        if (!item.IsImported && item.Quantity > 1) return new(item.Quantity, owners, null);
+        return !item.ByPortion && owners > 1 ? new(1, owners, "доли") : null;
     }
 
     public static PersonalLine[] Lines(ReceiptDto receipt, string personId) =>

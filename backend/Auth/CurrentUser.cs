@@ -7,7 +7,9 @@ public interface ICurrentUser { long Id { get; } bool CanSelectForOthers => fals
 public sealed class CurrentUser(IHttpContextAccessor accessor, IConfiguration configuration) : ICurrentUser
 {
     // Username может перейти другому человеку. Право закреплено за числовым Telegram ID.
-    public bool CanSelectForOthers => Id > 0 && Id == configuration.GetValue<long?>("Telegram:AdminUserId");
+    public bool CanSelectForOthers => HasAdminAccess(configuration, Id);
+    internal static bool HasAdminAccess(IConfiguration configuration, long telegramId) =>
+        telegramId > 0 && telegramId == configuration.GetValue<long?>("Telegram:AdminUserId");
     public long Id => long.TryParse(accessor.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier), out var id)
         ? id : throw new ReceiptException(401, "Необходимо войти.");
 }

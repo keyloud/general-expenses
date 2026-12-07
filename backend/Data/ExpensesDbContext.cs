@@ -53,6 +53,9 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         receipt.ToTable("receipts"); // Настраиваем таблицу
         receipt.HasKey(x => x.Id); // Настраиваем первичный ключ
         receipt.Property(x => x.Title).HasMaxLength(100).HasDefaultValue("Ужин с друзьями"); // Настраиваем столбец с ограничением длины и значением по умолчанию
+        receipt.Property(x => x.Phrase).HasMaxLength(100);
+        receipt.Property(x => x.CategorySource).HasDefaultValue(ReceiptCategorySource.Automatic);
+        receipt.HasIndex(x => new { x.Category, x.CategorySource });
         receipt.Property(x => x.CreatedAt).HasDefaultValueSql("CURRENT_TIMESTAMP"); // Настраиваем столбец с значением по умолчанию в виде текущей временной метки
         receipt.HasIndex(x => x.CreatedAt); // Настраиваем индекс по столбцу CreatedAt для ускорения поиска
         receipt.Property(x => x.Revision).IsConcurrencyToken(); // Настраиваем столбец Revision как токен конкурентного доступа для предотвращения конфликтов при параллельных изменениях

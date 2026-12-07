@@ -139,7 +139,10 @@ public sealed class HaikuReceiptRecognizer(HttpClient client, IConfiguration con
         var explained = difference is not (null or 0) && applied.Length > 0 &&
             applied.All(adjustment => adjustment.Amount.HasValue) && sum + applied.Sum(adjustment => adjustment.Amount!.Value) == total;
         var hasEvidence = receipt.DocumentType is "purchase" or "bill" || total.HasValue;
-        return new(items, total, hasEvidence, adjustments, new(sum, difference, explained), printedTotal, qr?.Amount, [.. warnings], subtotal);
+        var category = ReceiptCategories.FromModel(receipt.ReceiptCategory.ValueKind == JsonValueKind.String
+            ? receipt.ReceiptCategory.GetString() : null);
+        return new(items, total, hasEvidence, adjustments, new(sum, difference, explained), printedTotal, qr?.Amount,
+            [.. warnings], subtotal, category);
     }
 
     private static RecognizedReceiptItem ToItem(ExtractedItem item)
@@ -181,7 +184,8 @@ public sealed class HaikuReceiptRecognizer(HttpClient client, IConfiguration con
     private sealed record GatewayMessage(string? Content);
     private sealed record ExtractedReceipt([property: JsonRequired] string DocumentType,
         [property: JsonRequired] ExtractedItem[] Items, [property: JsonRequired] long? TotalKopecks,
-        [property: JsonRequired] long? SubtotalKopecks, [property: JsonRequired] ExtractedAdjustment[] Adjustments);
+        [property: JsonRequired] long? SubtotalKopecks, [property: JsonRequired] ExtractedAdjustment[] Adjustments,
+        [property: JsonPropertyName("receiptCategory")] JsonElement ReceiptCategory);
     private sealed record ExtractedItem([property: JsonRequired] string Name, [property: JsonRequired] decimal? Quantity,
         [property: JsonRequired] string? Unit, [property: JsonRequired] long? UnitPriceKopecks, [property: JsonRequired] long? AmountKopecks,
         long? OriginalUnitPriceKopecks, long? DiscountKopecks);

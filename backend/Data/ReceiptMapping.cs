@@ -4,12 +4,17 @@ public static class ReceiptMapping
 {
     public static ReceiptDto ToDto(ReceiptEntity entity)
     {
-        var participants = entity.Participants.OrderBy(x => x.Position).Select(x => new Participant(x.Id, x.Name, x.Initial, x.UserId.HasValue, x.Finished)).ToArray();
+        var participants = entity.Participants.OrderBy(x => x.Position).Select(x =>
+            new Participant(x.Id, x.Name, x.Initial, x.UserId.HasValue, x.Finished, x.AddedLocally && x.UserId == null)).ToArray();
         var ordered = entity.Items.OrderBy(x => x.Position).ToArray();
         var items = ordered.Select(ToItem).ToArray();
         var assignments = ordered.ToDictionary(x => x.Id, x => Owners(x, participants));
         return new(participants, items, assignments, ReceiptCalculator.Calculate(items, assignments, participants),
-            entity.Revision, entity.InstanceId, entity.Id, entity.Title, entity.CreatedAt);
+            entity.Revision, entity.InstanceId, entity.Id, entity.Title, entity.CreatedAt)
+        {
+            Category = entity.Category, CategorySource = entity.CategorySource,
+            RecognizedCategory = entity.RecognizedCategory, Phrase = entity.Phrase
+        };
     }
 
     private static ReceiptItem ToItem(ItemEntity item) => new(item.Id, item.Name, item.Detail, item.Amount, item.Quantity,
@@ -22,7 +27,7 @@ public static class ReceiptMapping
     {
         var entity = new ReceiptEntity { Id = snapshot.Id, Title = snapshot.Title, CreatedAt = snapshot.CreatedAt == default ? DateTimeOffset.UtcNow : snapshot.CreatedAt, InstanceId = snapshot.InstanceId, Revision = snapshot.Revision };
         entity.Participants = snapshot.Participants.Select((p, index) => new ParticipantEntity
-            { ReceiptId = entity.Id, Id = p.Id, Name = p.Name, Initial = p.Initial, Position = index }).ToList();
+            { ReceiptId = entity.Id, Id = p.Id, Name = p.Name, Initial = p.Initial, Position = index, AddedLocally = p.IsLocal }).ToList();
         Apply(entity, snapshot);
         return entity;
     }
@@ -32,6 +37,10 @@ public static class ReceiptMapping
     public static void Apply(ReceiptEntity entity, ReceiptDto snapshot)
     {
         entity.Revision = snapshot.Revision;
+        entity.Category = snapshot.Category;
+        entity.CategorySource = snapshot.CategorySource;
+        entity.RecognizedCategory = snapshot.RecognizedCategory;
+        entity.Phrase = snapshot.Phrase;
         var desired = snapshot.Items.Select((item, index) => (item, index,
             owners: snapshot.Assignments.GetValueOrDefault(item.Id) ?? [])).ToList();
 

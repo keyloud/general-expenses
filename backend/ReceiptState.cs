@@ -17,6 +17,10 @@ public sealed class ReceiptState
         new("drink3", "Домашний лимонад", "Стакан 3 из 3 · 300 мл", 20000)
     ];
     private readonly Dictionary<string, string[]> assignments = [];
+    private ReceiptCategory? category;
+    private ReceiptCategorySource categorySource;
+    private ReceiptCategory? recognizedCategory;
+    private string? phrase;
 
     public ReceiptState() { }
 
@@ -28,6 +32,10 @@ public sealed class ReceiptState
         createdAt = snapshot.CreatedAt;
         instanceId = snapshot.InstanceId;
         revision = snapshot.Revision;
+        category = snapshot.Category;
+        categorySource = snapshot.CategorySource;
+        recognizedCategory = snapshot.RecognizedCategory;
+        phrase = snapshot.Phrase;
         participants = snapshot.Participants.ToArray();
         items.Clear();
         items.AddRange(snapshot.Items);
@@ -79,7 +87,25 @@ public sealed class ReceiptState
             throw new ReceiptException(400, "Добавьте от 1 до 250 позиций.");
         // Сначала проверяем весь черновик. Он становится частью чека только целиком.
         items.AddRange(request.Items.Select(item => ImportItem(item!)).ToArray());
+        recognizedCategory ??= request.RecognizedCategory;
+        if (request.CategorySelection is { } selection) SetCategory(selection.Category);
+        else if (categorySource == ReceiptCategorySource.Automatic && category is null && request.RecognizedCategory is { } suggestion)
+            SetTheme(suggestion);
     });
+
+    public ReceiptDto ChangeCategory(ReceiptCategoryRequest request) => Change(request, () => SetCategory(request.Category));
+
+    private void SetCategory(ReceiptCategory? selection)
+    {
+        categorySource = selection.HasValue ? ReceiptCategorySource.Manual : ReceiptCategorySource.Automatic;
+        SetTheme(selection ?? recognizedCategory);
+    }
+
+    private void SetTheme(ReceiptCategory? next)
+    {
+        if (next != category || phrase is null) phrase = ReceiptCategories.Phrase(receiptId, next);
+        category = next;
+    }
 
     private ReceiptItem ImportItem(ImportedItem item)
     {
@@ -172,5 +198,8 @@ public sealed class ReceiptState
     private ReceiptDto Snapshot() => new(participants.ToArray(), items.ToArray(),
         assignments.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray()),
         ReceiptCalculator.Calculate(items, assignments, participants), revision, instanceId,
-        receiptId, title, createdAt);
+        receiptId, title, createdAt)
+    {
+        Category = category, CategorySource = categorySource, RecognizedCategory = recognizedCategory, Phrase = phrase
+    };
 }

@@ -116,6 +116,9 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
+                    b.Property<bool>("AddedLocally")
+                        .HasColumnType("boolean");
+
                     b.Property<long?>("ConfirmedByAdminId")
                         .HasColumnType("bigint");
 
@@ -185,10 +188,21 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.Property<string>("Id")
                         .HasColumnType("text");
 
+                    b.Property<int?>("Category")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("CategorySource")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0);
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("timestamp with time zone")
                         .HasDefaultValueSql("CURRENT_TIMESTAMP");
+
+                    b.Property<int?>("CreatedCategory")
+                        .HasColumnType("integer");
 
                     b.Property<string>("InstanceId")
                         .IsRequired()
@@ -207,6 +221,13 @@ namespace GeneralExpenses.Api.Data.Migrations
 
                     b.Property<string>("PaymentUrl")
                         .HasColumnType("text");
+
+                    b.Property<string>("Phrase")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)");
+
+                    b.Property<int?>("RecognizedCategory")
+                        .HasColumnType("integer");
 
                     b.Property<long>("Revision")
                         .IsConcurrencyToken()
@@ -231,6 +252,8 @@ namespace GeneralExpenses.Api.Data.Migrations
 
                     b.HasIndex("SharedInviteToken")
                         .IsUnique();
+
+                    b.HasIndex("Category", "CategorySource");
 
                     b.ToTable("receipts", (string)null);
                 });
