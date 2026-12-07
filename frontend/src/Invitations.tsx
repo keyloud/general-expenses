@@ -3,9 +3,9 @@ import { ApiError, requestJson } from './api';
 import { Link2, Plus } from 'lucide-react';
 import { ScreenTitle } from './ui';
 import { useNotificationPermission } from './NotificationPermission';
+import { botUrl } from './telegramBot';
 import s from './App.module.css';
 
-const botUrl = 'https://t.me/porovnu_expenses_bot';
 const legacyStart = /^invite_([a-f0-9]{48})$/;
 export const sharedInviteToken = /^(?:[A-Za-z0-9_-]{32}|[a-f0-9]{48})$/;
 

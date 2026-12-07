@@ -1,0 +1,7 @@
+{
+	admin 127.0.0.1:2019
+}
+
+{$APP_DOMAIN} {
+	reverse_proxy app:8080
+}

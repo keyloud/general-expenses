@@ -12,7 +12,8 @@ using Microsoft.EntityFrameworkCore;
 namespace GeneralExpenses.Api.Auth;
 
 [ApiController, Route("api/auth")]
-public sealed class AuthController(ExpensesDbContext db, IConfiguration configuration, ICurrentUser current) : ControllerBase
+public sealed class AuthController(ExpensesDbContext db, IConfiguration configuration, ICurrentUser current,
+    IWebHostEnvironment environment) : ControllerBase
 {
     [HttpGet("me")]
     public async Task<IActionResult> Me(CancellationToken ct)
@@ -50,6 +51,7 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
     [AllowAnonymous, HttpPost("local")]
     public async Task<IActionResult> Local(LocalLogin request, CancellationToken ct)
     {
+        if (!environment.IsDevelopment()) return NotFound();
         var expected = configuration["Auth:LocalKey"];
         // Нет ключа на сервере — локальный вход выключен. localhost сам по себе не даёт прав.
         if (string.IsNullOrEmpty(expected) || expected.Length < 32 ||

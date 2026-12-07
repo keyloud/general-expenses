@@ -4,6 +4,7 @@ import { UserRound } from 'lucide-react';
 import { Actions } from './ui';
 import { routeTelegramInvite } from './Invitations';
 import { NotificationPermissionProvider, type WriteAccess } from './NotificationPermission';
+import { botUrl } from './telegramBot';
 import s from './App.module.css';
 
 type User = { id: string; name: string; username: string | null; isLocal: boolean; canSelectForOthers: boolean;
@@ -153,7 +154,7 @@ export function AuthGate({ children }: { children: (user: User, adminMode: boole
         {inTelegram ? <><p>Для повторного входа закройте Mini App и откройте его заново.</p>
           <button className={s.addButton} onClick={() => window.location.reload()}>Повторить подключение</button></> :
           <><p>{localDevelopment ? 'Откройте приложение через Telegram или войдите в локальный аккаунт разработчика.' : 'Откройте приложение кнопкой меню в чате с ботом.'}</p>
-            <a className={s.backLink} href="https://t.me/porovnu_expenses_bot" target="_blank" rel="noreferrer">Перейти к боту ↗</a>
+            <a className={s.backLink} href={botUrl} target="_blank" rel="noreferrer">Перейти к боту ↗</a>
             {localDevelopment && <details className={s.localLogin}><summary>Локальная разработка</summary>
               <form onSubmit={localLogin}>
                 <label htmlFor="local-key">Ключ локального входа</label>

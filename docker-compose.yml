@@ -1,0 +1,99 @@
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  app:
+    <<: *service-defaults
+    image: ${APP_IMAGE:-porovnu:local}
+    build:
+      context: .
+      args:
+        VITE_TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-porovnu_expenses_bot}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      AllowedHosts: ${APP_DOMAIN:?Set APP_DOMAIN}
+      ReverseProxy__KnownProxy: ${CADDY_PROXY_IP:-172.30.96.2}
+      ConnectionStrings__Expenses: ${CONNECTION_STRING_EXPENSES:-Host=postgres;Port=5432;Database=${POSTGRES_DB:-general_expenses};Username=${POSTGRES_USER:-expenses};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD};Timeout=5}
+      Auth__KeysPath: /var/lib/porovnu/keys
+      Telegram__BotToken: ${TELEGRAM_BOT_TOKEN:-}
+      Telegram__BotUsername: ${TELEGRAM_BOT_USERNAME:-porovnu_expenses_bot}
+      Telegram__MiniAppUrl: https://${APP_DOMAIN:?Set APP_DOMAIN}/
+      Telegram__RunWorkers: ${TELEGRAM_RUN_WORKERS:-true}
+      Telegram__AdminUserId: ${TELEGRAM_ADMIN_USER_ID:-}
+      Timeweb__ApiKey: ${TIMEWEB_API_KEY:-}
+      Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command: Warning
+    volumes:
+      - session_keys:/var/lib/porovnu/keys
+    networks:
+      - proxy
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --max-time, "7", -H, "Host: ${APP_DOMAIN:?Set APP_DOMAIN}", "http://127.0.0.1:8080/health"]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    <<: *service-defaults
+    image: postgres:18-bookworm
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-general_expenses}
+      POSTGRES_USER: ${POSTGRES_USER:-expenses}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  caddy:
+    <<: *service-defaults
+    image: caddy:2-alpine
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      proxy:
+        ipv4_address: ${CADDY_PROXY_IP:-172.30.96.2}
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:2019/config/"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: ${PROXY_SUBNET:-172.30.96.0/28}
+  data:
+    internal: true
+
+volumes:
+  postgres_data:
+  session_keys:
+  caddy_data:
+  caddy_config:

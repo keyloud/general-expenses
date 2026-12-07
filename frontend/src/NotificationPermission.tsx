@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { requestJson } from './api';
+import { botUrl } from './telegramBot';
 import s from './App.module.css';
 
 export type WriteAccess = 'unknown' | 'allowed' | 'unavailable';
-const botLink = 'https://t.me/porovnu_expenses_bot';
 const notice = 'Персональный итог не придёт в Telegram, пока вы не разрешите отправку сообщений.';
 const PermissionContext = createContext<{
   beforeAction: () => Promise<boolean>;
@@ -159,9 +159,9 @@ export function NotificationPermissionNotice() {
   return <aside className={s.permissionNotice} aria-label="Уведомления Telegram">
     <p role="status">{notice}</p>
     {supported ? <button className={s.link} type="button" onClick={open}>Включить уведомления</button>
-      : <a className={s.link} href={botLink} onClick={event => {
+      : <a className={s.link} href={botUrl} onClick={event => {
         const app = window.Telegram?.WebApp;
-        if (app?.openTelegramLink) { event.preventDefault(); app.openTelegramLink(botLink); }
+        if (app?.openTelegramLink) { event.preventDefault(); app.openTelegramLink(botUrl); }
       }}>Открыть чат с ботом</a>}
   </aside>;
 }

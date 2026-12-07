@@ -8,15 +8,16 @@ public record PreparedInvitation(string Id);
 
 public sealed class TelegramInvitationShare(IHttpClientFactory clients, IConfiguration config, ICurrentUser current)
 {
+    private readonly string botUrl = $"https://t.me/{config["Telegram:BotUsername"]?.Trim() ?? "porovnu_expenses_bot"}";
     private sealed record TelegramResponse(bool Ok, PreparedInvitation? Result);
 
     public Task<PreparedInvitation> Prepare(string code, InvitationInfo invite, CancellationToken ct) =>
-        PrepareMessage(Article($"https://t.me/porovnu_expenses_bot?start=invite_{code}",
+        PrepareMessage(Article($"{botUrl}?start=invite_{code}",
             $"Приглашение для {invite.ParticipantName} в счёт «{invite.Title}»."), ct);
 
     public async Task<PreparedInvitation> PrepareShared(string code, SharedInvitationMessage invite, CancellationToken ct)
     {
-        var url = $"https://t.me/porovnu_expenses_bot?startapp=join_{code}";
+        var url = $"{botUrl}?startapp=join_{code}";
         var message = $"<b>{WebUtility.HtmlEncode(invite.OwnerName)} приглашает вас разделить счёт!</b>\n\n"
             + $"Счёт: «{WebUtility.HtmlEncode(invite.Title)}»\n\n"
             + "Присоединяйтесь и выберите свои позиции. Поровну посчитает, сколько нужно перевести.\n\n"

@@ -2,7 +2,7 @@ param([switch]$Migrate, [string]$ImportReceipt)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $settings = Get-Content (Join-Path $projectRoot '.local/database.json') -Raw | ConvertFrom-Json
-$names = @('ConnectionStrings__Expenses', 'Telegram__BotToken', 'Auth__LocalKey', 'Auth__KeysPath', 'Auth__AllowHttp', 'DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'Timeweb__ApiKey')
+$names = @('ConnectionStrings__Expenses', 'Telegram__BotToken', 'Telegram__AdminUserId', 'Auth__LocalKey', 'Auth__KeysPath', 'Auth__AllowHttp', 'ASPNETCORE_ENVIRONMENT', 'DOTNET_ENVIRONMENT', 'DOTNET_CLI_HOME', 'NUGET_PACKAGES', 'Timeweb__ApiKey')
 $previous = @{}
 foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 try {
@@ -27,6 +27,7 @@ try {
     $env:Auth__KeysPath = Join-Path $projectRoot '.local/data-protection'
     # Этот скрипт запускает API только локально. На хостинге оставляем Secure cookies.
     $env:Auth__AllowHttp = 'true'
+    $env:ASPNETCORE_ENVIRONMENT = $env:DOTNET_ENVIRONMENT = 'Development'
     if ($Migrate) {
         dotnet run --no-launch-profile --project "$projectRoot/backend/GeneralExpenses.Api.csproj" -- --migrate
     } elseif ($ImportReceipt) {

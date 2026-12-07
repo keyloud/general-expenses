@@ -2,14 +2,30 @@ using GeneralExpenses.Api.Auth;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.HttpOverrides;
 using GeneralExpenses.Api;
 using GeneralExpenses.Api.Data;
 using Microsoft.EntityFrameworkCore;
+using System.Net;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
+var allowHttp = builder.Environment.IsDevelopment() && builder.Configuration.GetValue<bool>("Auth:AllowHttp");
+var proxyAddress = builder.Configuration["ReverseProxy:KnownProxy"];
+if (!string.IsNullOrWhiteSpace(proxyAddress))
+{
+    if (!IPAddress.TryParse(proxyAddress, out var proxy))
+        throw new InvalidOperationException("ReverseProxy:KnownProxy должен содержать IP-адрес Caddy.");
+    builder.Services.Configure<ForwardedHeadersOptions>(options =>
+    {
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        options.KnownIPNetworks.Clear();
+        options.KnownProxies.Clear();
+        options.KnownProxies.Add(proxy);
+    });
+}
 // Локальная разработка пишет логи в терминал, без доступа к журналу событий Windows.
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
@@ -24,9 +40,9 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     options.Cookie.HttpOnly = true;
     // Telegram Web может открывать Mini App во вложенном окне другого сайта.
     // Для HTTPS разрешаем такую cookie; изменения дополнительно защищены заголовком ниже.
-    options.Cookie.SameSite = builder.Configuration.GetValue<bool>("Auth:AllowHttp")
+    options.Cookie.SameSite = allowHttp
         ? SameSiteMode.Strict : SameSiteMode.None;
-    options.Cookie.SecurePolicy = builder.Configuration.GetValue<bool>("Auth:AllowHttp")
+    options.Cookie.SecurePolicy = allowHttp
         ? CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.Always;
     options.ExpireTimeSpan = TimeSpan.FromHours(8);
     options.SlidingExpiration = false;
@@ -43,6 +59,7 @@ if (builder.Configuration["Auth:KeysPath"] is { Length: > 0 } keysPath)
 var connection = builder.Configuration.GetConnectionString("Expenses")
     ?? throw new InvalidOperationException("Задайте ConnectionStrings__Expenses или запустите scripts/Start-Backend.ps1.");
 builder.Services.AddDbContext<ExpensesDbContext>(options => options.UseNpgsql(connection));
+builder.Services.AddHealthChecks().AddCheck<DatabaseHealthCheck>("postgres", timeout: TimeSpan.FromSeconds(5));
 builder.Services.AddScoped<ReceiptStore>();
 builder.Services.AddScoped<InvitationStore>();
 builder.Services.AddHttpClient<IReceiptRecognizer, HaikuReceiptRecognizer>(c => c.Timeout = TimeSpan.FromSeconds(90))
@@ -64,8 +81,13 @@ builder.Services.AddScoped<TelegramInvitationShare>();
 // Токен находится в URL Bot API, поэтому журналирование HttpClient отключено.
 builder.Services.AddHttpClient("TelegramBot", c => c.Timeout = TimeSpan.FromSeconds(40))
     .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
-if (!string.IsNullOrWhiteSpace(builder.Configuration["Telegram:MiniAppUrl"]))
+var miniAppAddress = builder.Configuration["Telegram:MiniAppUrl"];
+var runTelegramWorkers = builder.Configuration.GetValue("Telegram:RunWorkers", !string.IsNullOrWhiteSpace(miniAppAddress));
+if (runTelegramWorkers)
 {
+    if (!Uri.TryCreate(miniAppAddress, UriKind.Absolute, out var telegramApp) || telegramApp.Scheme != Uri.UriSchemeHttps ||
+        string.IsNullOrWhiteSpace(builder.Configuration["Telegram:BotToken"]))
+        throw new InvalidOperationException("Для запуска Telegram задайте BotToken и HTTPS-адрес MiniAppUrl.");
     builder.Services.AddHostedService<TelegramChatBot>();
     builder.Services.AddHostedService<SettlementSender>();
 }
@@ -84,17 +106,21 @@ await using (var scope = app.Services.CreateAsyncScope())
     ReceiptDto? import = null;
     if (importIndex >= 0)
     {
+        if (!app.Environment.IsDevelopment()) throw new InvalidOperationException("Команда --import-receipt доступна в Development.");
         if (importIndex + 1 >= args.Length) throw new ArgumentException("Укажите путь к JSON чека.");
         import = JsonSerializer.Deserialize<ReceiptDto>(await File.ReadAllTextAsync(args[importIndex + 1]),
             new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? throw new ArgumentException("Пустой JSON чека.");
     }
-    await ReceiptStore.InitializeAsync(db, import);
+    if (app.Environment.IsDevelopment()) await ReceiptStore.InitializeAsync(db, import);
+    else if ((await db.Database.GetPendingMigrationsAsync()).Any())
+        throw new InvalidOperationException("Примените миграции командой --migrate перед запуском API.");
     if (importIndex >= 0) return;
 }
+if (!string.IsNullOrWhiteSpace(proxyAddress)) app.UseForwardedHeaders();
 app.UseExceptionHandler();
 // В режиме Telegram preview --webroot указывает на результат сборки React.
 // Стартовая страница нужна до входа, поэтому статика подключается до авторизации API.
-if (app.Configuration["webroot"] is not null)
+if (Directory.Exists(app.Environment.WebRootPath))
 {
     app.UseDefaultFiles();
     app.UseStaticFiles();
@@ -102,7 +128,7 @@ if (app.Configuration["webroot"] is not null)
 // Браузер не может отправить этот заголовок с чужого сайта без разрешения CORS.
 // CORS не включён: интерфейс и API обслуживаются с одного origin (в dev — proxy Vite).
 const string receiptHubPath = "/hubs/receipts";
-var miniAppOrigin = Uri.TryCreate(app.Configuration["Telegram:MiniAppUrl"], UriKind.Absolute, out var miniAppUrl)
+var miniAppOrigin = Uri.TryCreate(miniAppAddress, UriKind.Absolute, out var miniAppUrl)
     ? miniAppUrl.GetLeftPart(UriPartial.Authority) : null;
 app.Use(async (context, next) =>
 {
@@ -134,6 +160,7 @@ app.Use(async (context, next) =>
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseRateLimiter();
+app.MapHealthChecks("/health").AllowAnonymous();
 app.MapControllers();
 app.MapHub<ReceiptHub>(receiptHubPath, options => options.CloseOnAuthenticationExpiration = true);
 app.Run();
