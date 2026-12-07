@@ -1,23 +1,23 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Camera, ImageOff, Pencil, Plus, Trash2 } from 'lucide-react';
-import { ApiError, maxReceiptPhotos as maxPhotos, maxReceiptPhotoBytes as maxBytes, recognizeReceiptPhoto } from './api';
+import { ApiError, maxReceiptPhotos as maxPhotos, maxReceiptPhotoBytes as maxBytes, recognizeReceiptPhoto, type Receipt } from './api';
 import { money } from './receipt';
 import { assembleImport, draftWithOverallAdjustment, reconcilesDifference, toImportItem,
-  type DraftItem, type ImportItem, type RecognizedPhoto } from './receiptImport';
+  type DraftItem, type ImportItem, type ImportPayload, type RecognizedPhoto } from './receiptImport';
 import s from './ReceiptPhotoImport.module.css';
 import app from './App.module.css';
 import { IconButton, RefreshButton, ScreenTitle } from './ui';
 import { SortablePhotos } from './SortablePhotos';
+import { CategoryPicker, categoryName, type CategorySelection } from './ReceiptCategories';
 
 const splitError = 'Для режима «По порциям» нужно от 1 до 999 порций с одинаковой ценой в целых копейках. Проверьте сумму и количество или выберите «Поровну».';
 type Photo = { id: string; file: File; url: string; result?: RecognizedPhoto; error?: string };
 type Props = {
-  receiptId: string;
-  title: string;
+  receipt: Receipt;
   locked: boolean;
   busy: boolean;
   error: string;
-  onSave: (importId: string, items: ImportItem[], photos: File[]) => Promise<boolean>;
+  onSave: (payload: ImportPayload, photos: File[]) => Promise<boolean>;
   onReload: () => Promise<boolean>;
   onClose: (savedCount?: number) => void;
 };
@@ -28,7 +28,8 @@ function Preview({ photo, alt, compact = false }: { photo: Photo; alt: string; c
     : <img src={photo.url} alt={alt} onError={() => setUnavailable(true)} />;
 }
 
-export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSave, onReload, onClose }: Props) {
+export function ReceiptPhotoImport({ receipt, locked, busy, error, onSave, onReload, onClose }: Props) {
+  const { id: receiptId, title } = receipt;
   const files = useRef<HTMLInputElement>(null);
   const source = useRef<HTMLDetailsElement>(null);
   const content = useRef<HTMLElement>(null);
@@ -43,6 +44,7 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
   const [problem, setProblem] = useState('');
   const [draft, setDraft] = useState<DraftItem[]>([]);
   const [recognition, setRecognition] = useState<ReturnType<typeof assembleImport> | null>(null);
+  const [categorySelection, setCategorySelection] = useState<CategorySelection>();
   const [edit, setEdit] = useState<DraftItem | null>(null);
   const [editError, setEditError] = useState('');
   const [changed, setChanged] = useState(false);
@@ -128,6 +130,7 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
       }
       setDraft(assembled.rows);
       setRecognition(assembled);
+      setCategorySelection(undefined);
       setOriginal(null);
       setAcceptDifference(false);
       setChanged(false);
@@ -195,11 +198,21 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
     (difference !== null && difference !== 0) || draft.some(row => row.warning);
   const valid = sumKnown && !splitConflicts.includes(true) && draft.length > 0 && draft.length <= 250;
   const selectedPhoto = photos.find(photo => photo.id === original);
+  const suggestedCategory = recognition?.suggestedCategory ?? null;
+  const manualCategory = receipt.categorySource === 1 ? receipt.category : null;
+  const selectedCategory = categorySelection === undefined ? manualCategory : categorySelection.category;
+  const automaticCategory = (receipt.categorySource === 0 ? receipt.category : receipt.recognizedCategory) ?? suggestedCategory;
+  const categoryHelp = recognition?.categoryConflict ? 'На снимках распознаны разные категории. Можно выбрать вручную.'
+    : receipt.category != null && suggestedCategory != null && suggestedCategory !== 0 && receipt.category !== suggestedCategory
+      ? `Распознано «${categoryName(suggestedCategory)}». Текущая категория — «${categoryName(receipt.category)}».`
+      : selectedCategory != null ? 'Категория выбрана вручную.'
+        : automaticCategory != null ? 'Определено автоматически' : undefined;
 
   async function save() {
     if (!valid || (needsAcknowledgement && !acceptDifference)) return;
     setSaveFailed(false);
-    if (await onSave(importId, validItems, photos.map(photo => photo.file))) onClose(validItems.length);
+    const payload = { importId, items: validItems, recognizedCategory: suggestedCategory, categorySelection };
+    if (await onSave(payload, photos.map(photo => photo.file))) onClose(validItems.length);
     else setSaveFailed(true);
   }
 
@@ -242,6 +255,10 @@ export function ReceiptPhotoImport({ receiptId, title, locked, busy, error, onSa
         <small>До 4 МБ на фото. Для длинного чека оставляйте 2–3 общие строки на соседних снимках.</small>
         {problem && <p className={app.errorBox} role="alert">{problem}</p>}
       </> : <>
+        <section className={`${app.paper} ${app.stack}`} aria-label="Категория чека">
+          <CategoryPicker value={selectedCategory} automaticCategory={automaticCategory} help={categoryHelp}
+            disabled={busy || locked} onChange={category => { setCategorySelection({ category }); setChanged(true); }} />
+        </section>
         <section className={`${app.paper} ${app.stack}`} aria-label="Сверка сумм">
           <div className={app.between}><small className={app.paperLabel}>Сумма позиций</small>
             <strong className={app.money}>{sumKnown ? money(draftSum) : 'Уточните цены'}</strong></div>

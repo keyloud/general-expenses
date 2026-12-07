@@ -1,5 +1,6 @@
 import type { Item, PersonId, Assignments } from './receipt';
 import type { RecognizedPhoto } from './receiptImport';
+import type { ReceiptCategory } from './ReceiptCategories';
 
 export type Receipt = {
   id: string;
@@ -10,7 +11,11 @@ export type Receipt = {
   isCompleted: boolean;
   isPaid: boolean;
   canSelectForOthers: boolean;
-  participants: { id: PersonId; name: string; initial: string; joined: boolean; finished: boolean }[];
+  category: ReceiptCategory | null;
+  categorySource: 0 | 1;
+  recognizedCategory: ReceiptCategory | null;
+  phrase: string;
+  participants: { id: PersonId; name: string; initial: string; joined: boolean; finished: boolean; isLocal: boolean }[];
   items: Item[];
   assignments: Assignments;
   result: { totals: Record<PersonId, number>; unassigned: number; total: number };
@@ -51,7 +56,8 @@ export async function requestJson<T>(path: string, method = 'GET', body?: object
 }
 
 export type ReceiptSummary = { id: string; title: string; createdAt: string; participantCount: number; itemCount: number;
-  total: number; canDelete: boolean; instanceId: string; revision: number; isCompleted: boolean; isPaid: boolean };
+  total: number; canDelete: boolean; instanceId: string; revision: number; isCompleted: boolean; isPaid: boolean;
+  category: ReceiptCategory | null };
 
 export type ReceiptDeliveryStatus = {
   status: 'pending' | 'unavailable' | 'sent' | 'failed' | 'unlinked' | 'unknown';

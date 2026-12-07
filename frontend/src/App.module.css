@@ -175,6 +175,18 @@
 .stepper button { width: 44px; height: 44px; border: 0; border-radius: 8px; background: var(--soft); color: var(--green); font-size: 20px; }
 
 .fields { gap: 8px; }
+.categoryPicker { display: grid; gap: 4px; min-width: 0; }
+.categoryPicker small { font-weight: normal; }
+.categoryControl { display: block; position: relative; }
+.categoryControl select, .page .categoryControl select {
+  width: 100%; min-height: 44px; appearance: none; padding: 8px 36px;
+  border: 1px solid #aebfac; border-radius: 8px; background: var(--paper);
+}
+.categoryIcon, .categoryChevron { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--green); }
+.categoryIcon { left: 10px; height: 18px; }
+.categoryChevron { right: 10px; width: 18px; height: 18px; }
+.categoryIcon svg, .categoryIcon img, .categoryTag svg, .categoryTag img { display: block; width: 18px; height: 18px; object-fit: contain; }
+.categoryTag { display: inline-flex; align-items: center; gap: 6px; width: fit-content; color: var(--green); font-size: .85rem; }
 .formPaper { border: 0; }
 .newReceiptCard { border: 0; border-radius: 8px 8px 0 0; box-shadow: none; }
 .page .newReceiptCard input:not([type=checkbox]) { font-weight: 400; }

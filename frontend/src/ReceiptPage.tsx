@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowLeft, Camera, Check, Pencil, Plus, Trash2 } from 'lucide-react';
-import { money, quantityLabel, receiptPhrase, type Item, type PersonId } from './receipt';
+import { money, quantityLabel, type Item, type PersonId } from './receipt';
 import { useReceipt } from './useReceipt';
 import { IssueInvite } from './Invitations';
 import { requestJson, type AdminDelivery, type ReceiptDeliveryStatus } from './api';
@@ -8,6 +8,7 @@ import { AddItemForm } from './AddItemForm';
 import { ReceiptPhotoImport } from './ReceiptPhotoImport';
 import { ReceiptPhotos } from './ReceiptPhotos';
 import { ReceiptMeta, ReceiptStamp } from './ReceiptPaper';
+import { CategoryDialog, CategoryTag } from './ReceiptCategories';
 import { Actions, IconButton, RefreshButton, ScreenTitle } from './ui';
 import { NotificationPermissionNotice, useNotificationPermission } from './NotificationPermission';
 import s from './App.module.css';
@@ -60,15 +61,17 @@ function useAdminDelivery(receiptId: string, enabled: boolean) {
   return { delivery, deliveryError };
 }
 
-export function ReceiptPage({ receiptId }: { receiptId: string }) {
+export function ReceiptPage({ receiptId, adminMode }: { receiptId: string; adminMode: boolean }) {
   const { beforeAction } = useNotificationPermission();
   const { receipt, busy, error, live, perform } = useReceipt(receiptId);
   const [screen, setScreen] = useState<'receipt' | 'photo' | 'item'>('receipt');
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingCategory, setEditingCategory] = useState(false);
   const [tab, setTab] = useState<'people' | 'items' | 'photos'>('people');
   const [active, setActive] = useState<PersonId>('');
-  const [adminMode, setAdminMode] = useState(false);
   const [self, setSelf] = useState('');
+  const [addingLocal, setAddingLocal] = useState(false);
+  const [localName, setLocalName] = useState('');
   const [imported, setImported] = useState(0);
   const [tear, setTear] = useState(false);
   const adminEnabled = Boolean(receipt?.canSelectForOthers && adminMode);
@@ -87,8 +90,12 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
   const me = participants.find(person => person.id === receipt.myParticipantId);
   const editingLocked = receipt.isCompleted || Boolean(me?.finished);
   const admin = adminEnabled && !receipt.isCompleted;
-  const current = admin ? participants.find(person => person.id === active) ?? me ?? participants[0] : me;
-  const unclaimed = participants.filter(person => !person.joined && !person.finished);
+  const localParticipants = owner ? participants.filter(person => person.isLocal) : [];
+  const selectable = admin ? participants : participants.filter(person => person.id === me?.id || (owner && person.isLocal));
+  const current = receipt.isCompleted ? me : selectable.find(person => person.id === active) ?? me ?? selectable[0];
+  const managingLocal = owner && Boolean(current?.isLocal);
+  const unclaimed = participants.filter(person => !person.joined && !person.finished && !person.isLocal);
+  const mayAddLocal = owner && !receipt.isCompleted && (participants.length === 0 || participants.some(person => !person.finished));
   const selectionLocked = receipt.isCompleted || Boolean(current?.finished);
   const confirmed = participants.filter(person => person.finished).length;
   const lastWithRemainder = current && !current.finished && confirmed === participants.length - 1 && result.unassigned > 0;
@@ -98,10 +105,21 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
   async function confirmSelection() {
     if (!current) return;
     const action = current.finished ? 'reopen' : 'finish';
-    const prefix = admin ? '/admin/participants/' + encodeURIComponent(current.id) : '';
+    const target = encodeURIComponent(current.id);
+    const prefix = managingLocal ? `/participants/local/${target}`
+      : admin && current.id !== me?.id ? `/admin/participants/${target}` : '';
     const saved = await perform(prefix + '/' + action, 'POST');
     if (saved && action === 'finish' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches)
       setTear(true);
+  }
+
+  async function addLocalParticipant(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !mayAddLocal || !localName.trim()) return;
+    if (await perform('/participants/local', 'POST', { name: localName.trim() })) {
+      setAddingLocal(false);
+      setLocalName('');
+    }
   }
 
   function edit(item?: Item) {
@@ -121,9 +139,9 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
     void perform(`/items/${itemId}/participants/${personId}`, 'PUT', { selected, count, adminMode: admin });
   }
 
-  if (screen === 'photo') return <ReceiptPhotoImport receiptId={receiptId} title={receipt.title} locked={!owner || editingLocked}
+  if (screen === 'photo') return <ReceiptPhotoImport receipt={receipt} locked={!owner || editingLocked}
     busy={busy} error={error}
-    onSave={(importId, items, photos) => perform('/items/import-with-photos', 'POST', { importId, items }, photos)}
+    onSave={(payload, photos) => perform('/items/import-with-photos', 'POST', payload, photos)}
     onReload={perform} onClose={count => { setImported(count ?? 0); setScreen('receipt'); }} />;
 
   if (screen === 'item') {
@@ -137,11 +155,14 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
     <main className={s.page}>
       <nav className={s.between} aria-label="Навигация по чеку">
         <button type="button" className={s.link} onClick={home}><ArrowLeft /> Назад</button>
-        {refresh}
+        <div className={s.row}>{refresh}{owner && !editingLocked && <Actions label="Действия счёта">{close =>
+          <button type="button" disabled={busy} onClick={() => { close(); setEditingCategory(true); }}><Pencil /> Изменить категорию</button>}
+        </Actions>}</div>
       </nav>
       {error && <p className={s.errorBox} role="alert">{error}</p>}
       <section className={`${s.paper} ${s.summary}`} aria-label="Общая сумма">
         <ReceiptMeta id={receipt.id} createdAt={receipt.createdAt} />
+        <CategoryTag value={receipt.category} />
         <h1>{receipt.title}</h1>
         <small>Участников: {participants.length} · Позиций: {items.length}</small>
         <div className={s.paperTotal}>
@@ -152,8 +173,12 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
         <progress className={s.progress} max={result.total || 1} value={result.total - result.unassigned} aria-label="Распределённая сумма" />
         <div className={s.between}><small role="status">{live ? 'В сети' : 'Автообновление'}</small>
           <small>Распределено <strong className={s.money}>{progress}%</strong></small></div>
-        <p className={s.receiptPhrase}>{receiptPhrase(receipt.id)}</p>
+        {receipt.phrase && <p className={s.receiptPhrase}>{receipt.phrase}</p>}
       </section>
+      {editingCategory && owner && !editingLocked && <CategoryDialog
+        value={receipt.categorySource === 1 ? receipt.category : null} automaticCategory={receipt.recognizedCategory}
+        busy={busy} error={error} onSave={category => perform('/category', 'PUT', { category })}
+        onClose={() => setEditingCategory(false)} />}
       <NotificationPermissionNotice />
       {owner && !me && !editingLocked && unclaimed.length > 0 && <div className={s.fields}>
         <label>Кто вы в этом счёте?
@@ -165,9 +190,11 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
         <button className={s.secondary} disabled={busy || !unclaimed.some(person => person.id === self)}
           onClick={async () => { if (await beforeAction()) await perform('/me/' + self, 'PUT'); }}>Это я</button>
       </div>}
-      {admin && participants.length > 0 && <label>Выбор за участника
+      {!receipt.isCompleted && (admin ? selectable.length > 0 : localParticipants.length > 0) && <label>Выбор за участника
         <select value={current?.id ?? ''} onChange={event => setActive(event.target.value)}>
-          {participants.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+          {selectable.map(person => <option key={person.id} value={person.id}>
+            {person.name}{person.id === me?.id ? ' · вы' : person.isLocal ? ' · локально' : ''}
+          </option>)}
         </select>
       </label>}
       <div className={s.tabs} aria-label="Разделы чека">
@@ -222,24 +249,35 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
       </section>
       {tab === 'photos' && <ReceiptPhotos receipt={receipt} />}
       <section className={s.stack} aria-label="Участники" hidden={tab !== 'people'}>
-        {receipt.canSelectForOthers && <button className={s.secondary} type="button" aria-pressed={adminEnabled} onClick={() => setAdminMode(!adminMode)}>
-          {adminEnabled ? 'Выйти из режима администратора' : 'Режим администратора'}</button>}
         {showDelivery && <small role="status">{deliveryError ? 'Не удалось загрузить статусы отправки.' :
           delivery ? 'Автоматическая отправка в Telegram' : 'Проверяем отправку в Telegram…'}</small>}
-        {participants.length > 0 ? <div className={`${s.paper} ${s.perforatedList}`}>{participants.map(person => <div className={`${s.line} ${s.row}`} key={person.id}>
+        {participants.length > 0 ? <div className={`${s.paper} ${s.perforatedList}`}>{participants.map(person => <div className={s.line} key={person.id}>
+          <div className={s.row}>
           <span className={s.avatar}>{person.initial}</span>
           <div className={`${s.stack} ${s.grow}`}><strong>{person.name}{person.id === me?.id && ' · вы'}</strong>
-            <small>{person.finished ? 'Подтверждено' : person.joined ? 'Выбирает позиции' : 'Место свободно'}</small>
+            <small>{person.isLocal ? (person.finished ? 'Локально · подтверждено' : 'Локальный участник')
+              : person.finished ? 'Подтверждено' : person.joined ? 'Выбирает позиции' : 'Место свободно'}</small>
             {showDelivery && delivery?.participants[person.id] && <DeliveryStatus delivery={delivery.participants[person.id]} />}</div>
           <strong className={s.money}>{money(result.totals[person.id] ?? 0)}</strong>
+          </div>
+          {owner && person.isLocal && !receipt.isCompleted && <button className={s.link} type="button"
+            aria-label={`Позиции участника «${person.name}»`} onClick={() => { setActive(person.id); setTab('items'); }}>
+            {person.finished ? 'Посмотреть выбор' : 'Выбрать позиции'}</button>}
         </div>)}</div> : <p className={s.empty}>В чеке пока нет участников.</p>}
         {showDelivery && delivery?.summary && <DeliveryStatus delivery={delivery.summary} />}
         <div className={s.between}><small>Осталось разделить</small><strong>{money(result.unassigned)}</strong></div>
+        {mayAddLocal && (addingLocal ? <form className={`${s.paper} ${s.fields}`} onSubmit={addLocalParticipant}>
+          <label>Имя участника<input value={localName} maxLength={100} required disabled={busy}
+            onChange={event => setLocalName(event.target.value)} /></label>
+          <div className={s.row}><button type="submit" className={s.primary} disabled={busy || !localName.trim()}>Добавить</button>
+            <button type="button" className={s.link} disabled={busy} onClick={() => { setAddingLocal(false); setLocalName(''); }}>Отмена</button></div>
+        </form> : <button className={s.secondary} type="button" disabled={busy} onClick={() => setAddingLocal(true)}>
+          <Plus /> Добавить локального участника</button>)}
         {owner && !receipt.isCompleted && <IssueInvite receiptId={receiptId} />}
         {admin && participants.length > 0 && <>
           <button className={s.secondary} disabled={busy || !items.length || result.unassigned > 0}
             onClick={() => void perform('/admin/finish-all', 'POST')}>Завершить за всех</button>
-          <small>Если вы завершите счёт, бот пришлёт вам полный чек. Подключённые участники получат свои итоги.</small>
+          <small>Бот пришлёт сводку по всем участникам только вам.</small>
           {owner && !editingLocked && <button className={s.link} disabled={busy} onClick={() => void perform('/reset', 'POST')}>Сбросить общий выбор</button>}
         </>}
       </section>
@@ -248,7 +286,7 @@ export function ReceiptPage({ receiptId }: { receiptId: string }) {
       <div className={tear ? `${s.personalContent} ${s.tear}` : s.personalContent}
         onAnimationEnd={() => setTear(false)}>
       {current && <div className={s.between}>
-        <div className={s.stack}><small className={s.paperLabel}>{admin ? current.name : 'Ваша доля'}</small>
+        <div className={s.stack}><small className={s.paperLabel}>{admin || managingLocal ? current.name : 'Ваша доля'}</small>
           <strong className={s.bigMoney}>{money(result.totals[current.id] ?? 0)}</strong></div>
         <div className={s.personalSelection}><small>Выбрано позиций: {selectedCount}</small>
           {current.finished && <small className={s.done}>Подтверждено</small>}</div>

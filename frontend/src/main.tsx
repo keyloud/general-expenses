@@ -5,5 +5,5 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { AuthGate } from './AuthGate';
 createRoot(document.getElementById('root')!).render(<StrictMode>
-  <AuthGate>{user => <App profileName={user.name || user.username || ''} />}</AuthGate>
+  <AuthGate>{(user, adminMode) => <App profileName={user.name || user.username || ''} adminMode={adminMode} />}</AuthGate>
 </StrictMode>);

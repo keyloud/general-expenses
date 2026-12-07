@@ -7,6 +7,7 @@ import { formatPaymentPhone, normalizePaymentPhone } from './paymentPhone';
 import { Actions, IconButton, RefreshButton, ScreenTitle } from './ui';
 import { money } from './receipt';
 import { ReceiptMeta, ReceiptStamp } from './ReceiptPaper';
+import { CategoryPicker, CategoryTag, type ReceiptCategory } from './ReceiptCategories';
 import { useNotificationPermission } from './NotificationPermission';
 import s from './App.module.css';
 
@@ -39,7 +40,8 @@ export function ReceiptsPage() {
       <article key={receipt.instanceId} className={`${s.paper} ${s.ticket}`} data-actions={receipt.canDelete}>
         <a className={s.receiptLink} href={`#/receipts/${encodeURIComponent(receipt.id)}`}>
           <ReceiptMeta id={receipt.id} createdAt={receipt.createdAt} />
-          <div className={s.ticketTitle}><h2>{receipt.title}</h2><small>Участников: {receipt.participantCount}</small></div>
+          <div className={s.ticketTitle}><h2>{receipt.title}</h2><CategoryTag value={receipt.category} />
+            <div><small>Участников: {receipt.participantCount}</small></div></div>
           <div className={s.paperTotal}><strong className={s.money}>{money(receipt.total)}</strong>
             <ReceiptStamp paid={receipt.isPaid} /></div>
         </a>
@@ -101,6 +103,7 @@ export function CreateReceiptPage({ profileName }: { profileName: string }) {
   const { beforeAction } = useNotificationPermission();
   const [title, setTitle] = useState('');
   const [ownerName, setOwnerName] = useState(() => profileName.trim().slice(0, 100));
+  const [category, setCategory] = useState<ReceiptCategory | null>(null);
   const [payment, setPayment] = useState(false);
   const [phone, setPhone] = useState('');
   const [bank, setBank] = useState('');
@@ -133,7 +136,7 @@ export function CreateReceiptPage({ profileName }: { profileName: string }) {
     try {
       if (!await beforeAction()) return;
       const receipt = await requestJson<Receipt>('/receipts', 'POST', {
-        requestId, title: title.trim(), ownerName,
+        requestId, title: title.trim(), ownerName, category,
         paymentPhone: payment ? normalized : null,
         paymentBank: payment ? bank.trim() || null : null,
         paymentUrl: payment ? url.trim() || null : null,
@@ -147,11 +150,13 @@ export function CreateReceiptPage({ profileName }: { profileName: string }) {
     <main className={`${s.page} ${s.newReceiptPage}`}>
       <ScreenTitle title="Новый счёт" onBack={back} />
       <fieldset disabled={busy} className={`${s.paper} ${s.fields} ${s.newReceiptCard}`}>
-        <label>Название счёта<input value={title} maxLength={100} required placeholder="Например, ужин с друзьями"
+        <label>Название счёта<input value={title} maxLength={100} required placeholder="Например, покупки на выходные"
           onChange={event => setTitle(event.target.value)} /></label>
         <label>Ваше имя<input value={ownerName} maxLength={100} required aria-describedby="owner-name-help"
           onChange={event => setOwnerName(event.target.value)} /></label>
         <small id="owner-name-help">Под этим именем вас увидят другие участники</small>
+        <CategoryPicker value={category} onChange={setCategory}
+          help={category === null ? 'Определим категорию при распознавании чека' : undefined} />
       </fieldset>
       <fieldset disabled={busy} className={`${s.paper} ${s.fields} ${s.newReceiptCard}`}>
         <label className={`${s.row} ${s.paymentToggle}`} data-expanded={payment}><Wallet aria-hidden="true" /><span className={s.grow}>Реквизиты для перевода</span>

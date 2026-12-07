@@ -1,13 +1,16 @@
 import { parsePrice } from './price';
+import type { CategorySelection, ReceiptCategory } from './ReceiptCategories';
 
 type RecognizedItem = { name: string; quantity: number | null; unit?: string | null; unitAmount: number | null;
   amount?: number | null; warning: string | null; discount?: number | null };
 type Adjustment = { label: string; amount: number | null; forItem: boolean; includedInItems?: boolean };
 export type RecognizedPhoto = { items: RecognizedItem[]; total: number | null; hasReceiptEvidence: boolean;
   adjustments?: Adjustment[]; printedTotal?: number | null; qrTotal?: number | null; warnings?: string[];
-  subtotal?: number | null };
+  subtotal?: number | null; receiptCategory?: ReceiptCategory };
 export type ImportItem = { name: string; quantity: number; amount: number; byPortion: boolean;
   purchaseQuantity: number | null; purchaseUnit: string | null; purchaseUnitAmount: number | null };
+export type ImportPayload = { importId: string; items: ImportItem[]; recognizedCategory: ReceiptCategory | null;
+  categorySelection?: CategorySelection };
 export type DraftItem = {
   id: string; photoId?: string; name: string; quantity: string; unit: string; price: string; amount: string;
   byPortion: boolean; warning?: string; discount?: number;
@@ -25,6 +28,9 @@ const sameItem = (left: RecognizedItem, right: RecognizedItem) => {
 };
 
 export function assembleImport(photos: { id: string; result: RecognizedPhoto }[]) {
+  const detected = photos.flatMap(({ result }) => result.receiptCategory === undefined ? [] : [result.receiptCategory]);
+  const categories = [...new Set(detected.filter(category => category !== 0))];
+  const categoryConflict = categories.length > 1;
   const printed = photos.map(({ result }) => result.printedTotal === undefined ? result.total : result.printedTotal)
     .filter(total => total !== null);
   const qr = photos.map(({ result }) => result.qrTotal).filter(total => total != null);
@@ -75,6 +81,8 @@ export function assembleImport(photos: { id: string; result: RecognizedPhoto }[]
     qrTotal: qr.at(-1) ?? null,
     subtotal: photos.map(({ result }) => result.subtotal).filter(subtotal => subtotal != null).at(-1) ?? null,
     conflictingTotals,
+    suggestedCategory: categoryConflict ? null : categories.at(0) ?? detected.at(0) ?? null,
+    categoryConflict,
     adjustments,
     warnings: [...new Set(photos.flatMap(({ result }) => result.warnings ?? []))],
     hasReceiptEvidence: photos.some(({ result }) => result.hasReceiptEvidence),

@@ -6,7 +6,7 @@ import { routeTelegramInvite } from './Invitations';
 import { NotificationPermissionProvider, type WriteAccess } from './NotificationPermission';
 import s from './App.module.css';
 
-type User = { id: string; name: string; username: string | null; isLocal: boolean;
+type User = { id: string; name: string; username: string | null; isLocal: boolean; canSelectForOthers: boolean;
   writeAccess: WriteAccess; startParam: string | null };
 declare global {
   interface Window {
@@ -24,6 +24,15 @@ declare global {
 // StrictMode повторно запускает effects в разработке. Один общий Promise не даёт
 // отправить два входа одновременно; cookie хранит браузер, а не localStorage.
 let initialLogin: Promise<User> | undefined;
+const adminModeKey = 'porovnu.admin-mode-user';
+
+function saveAdminMode(userId: string | null) {
+  try {
+    if (userId === null) window.sessionStorage.removeItem(adminModeKey);
+    else window.sessionStorage.setItem(adminModeKey, userId);
+  } catch { /* Режим доступен и в WebView без хранилища. */ }
+}
+
 async function enter(): Promise<User> {
   const telegram = window.Telegram?.WebApp;
   telegram?.ready();
@@ -45,12 +54,17 @@ async function enter(): Promise<User> {
   }
   return requestJson<User>('/auth/telegram', 'POST', { initData: telegram.initData });
 }
-export function AuthGate({ children }: { children: (user: User) => ReactNode }) {
+export function AuthGate({ children }: { children: (user: User, adminMode: boolean) => ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
+  const [adminModeUser, setAdminModeUser] = useState(() => {
+    try { return window.sessionStorage.getItem(adminModeKey); }
+    catch { return null; }
+  });
+  const adminMode = Boolean(user?.canSelectForOthers && adminModeUser === user.id);
   const inTelegram = Boolean(window.Telegram?.WebApp.initData);
   const localDevelopment = import.meta.env.DEV;
   useEffect(() => {
@@ -78,7 +92,12 @@ export function AuthGate({ children }: { children: (user: User) => ReactNode }) 
       if (active && (inTelegram || !(cause instanceof ApiError) || cause.status !== 401))
         setError(cause instanceof ApiError ? cause.message : 'Не удалось связаться с сервером.');
     }).finally(() => { if (active) setLoading(false); });
-    const expired = () => { setUser(null); setError('Сессия закончилась. Войдите снова.'); };
+    const expired = () => {
+      setUser(null);
+      setAdminModeUser(null);
+      saveAdminMode(null);
+      setError('Сессия закончилась. Войдите снова.');
+    };
     window.addEventListener('session-expired', expired);
     return () => { active = false; window.removeEventListener('session-expired', expired); };
   }, [inTelegram]);
@@ -93,7 +112,13 @@ export function AuthGate({ children }: { children: (user: User) => ReactNode }) 
   }
   async function logout() {
     setBusy(true); setError('');
-    try { await requestJson('/auth/logout', 'POST'); setUser(null); initialLogin = undefined; }
+    try {
+      await requestJson('/auth/logout', 'POST');
+      setUser(null);
+      setAdminModeUser(null);
+      saveAdminMode(null);
+      initialLogin = undefined;
+    }
     catch { setError('Не удалось выйти. Попробуйте ещё раз.'); }
     finally { setBusy(false); }
   }
@@ -105,11 +130,17 @@ export function AuthGate({ children }: { children: (user: User) => ReactNode }) 
       </a>
       <Actions label="Аккаунт" trigger={<UserRound />}>{() => <>
         <small>{user.name}{user.isLocal ? ' · локальный аккаунт' : ''}</small>
+        {user.canSelectForOthers && <button type="button" role="switch" aria-checked={adminMode} disabled={busy}
+          onClick={() => {
+            const next = adminMode ? null : user.id;
+            setAdminModeUser(next);
+            saveAdminMode(next);
+          }}><span className={s.grow}>Режим администратора</span><span aria-hidden="true">{adminMode ? 'Вкл.' : 'Выкл.'}</span></button>}
         <button disabled={busy} type="button" onClick={logout}>Выйти</button>
       </>}</Actions></header>
     {error && <p className={s.errorBox} role="alert">{error}</p>}
     <NotificationPermissionProvider key={user.id} userId={user.id} access={user.writeAccess} local={user.isLocal}>
-      {children(user)}
+      {children(user, adminMode)}
     </NotificationPermissionProvider>
   </>;
   return <main className={s.page}>

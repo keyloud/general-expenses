@@ -5,7 +5,7 @@ import { CreateReceiptPage, ReceiptsPage } from './ReceiptsPage';
 
 // Hash хранит выбранный счёт в URL. Для двух экранов достаточно браузерной
 // навигации: работают прямые ссылки, перезагрузка и кнопки «Назад»/«Вперёд».
-export function App({ profileName }: { profileName: string }) {
+export function App({ profileName, adminMode }: { profileName: string; adminMode: boolean }) {
   const [hash, setHash] = useState(window.location.hash);
   useEffect(() => {
     const navigate = () => { setHash(window.location.hash); window.scrollTo(0, 0); };
@@ -22,6 +22,6 @@ export function App({ profileName }: { profileName: string }) {
   if (sharedInviteToken.test(shared)) return <SharedJoinPage key={shared} token={shared} />;
   const match = /^#\/receipts\/([a-zA-Z0-9-]+)$/.exec(hash);
   // key создаёт новое состояние для нового счёта: выбор и формы не «переезжают» между счетами.
-  if (match) return <ReceiptPage key={match[1]} receiptId={match[1]} />;
+  if (match) return <ReceiptPage key={match[1]} receiptId={match[1]} adminMode={adminMode} />;
   return <main style={{padding:32}}><h1>Страница не найдена</h1><a href="#/">Вернуться к счетам</a></main>;
 }

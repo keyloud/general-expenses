@@ -108,3 +108,13 @@ describe('receipt photo import', () => {
     expect(reconcilesDifference(6582, draft.adjustments)).toBe(false);
   });
 });
+it('выбирает одну согласованную категорию по снимкам и оставляет спорные позиции', () => {
+  const first: RecognizedPhoto = { items: [{ name: 'Чай', quantity: 1, unitAmount: 100, warning: null }],
+    total: 100, hasReceiptEvidence: true, receiptCategory: 2 };
+  const photos = [{ id: 'a', result: first }, { id: 'b', result: { ...first, receiptCategory: 0 as const } }];
+  expect(assembleImport(photos)).toMatchObject({ suggestedCategory: 2, categoryConflict: false });
+  const mixed = assembleImport([...photos, { id: 'c', result: { ...first, receiptCategory: 3 } }]);
+  expect(mixed).toMatchObject({ suggestedCategory: null, categoryConflict: true });
+  expect(mixed.rows).toHaveLength(3);
+  expect(assembleImport(photos.slice(1)).suggestedCategory).toBe(0);
+});

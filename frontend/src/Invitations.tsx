@@ -153,7 +153,8 @@ export function JoinPage({ token }: { token: string }) {
     </section></main>;
 }
 
-type SharedInvitation = { title: string; ownerName: string; suggestedName: string; joinedReceiptId: string | null };
+type SharedInvitation = { title: string; ownerName: string; suggestedName: string; joinedReceiptId: string | null;
+  localParticipants?: { id: string; name: string }[] };
 type NameCheck = { name: string; available: boolean } | { name: string; error: string };
 const duplicateName = 'Участник с таким именем уже есть. Укажите другое имя';
 
@@ -165,11 +166,16 @@ export function SharedJoinPage({ token }: { token: string }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [retryCheck, setRetryCheck] = useState(0);
+  const [localSeat, setLocalSeat] = useState('');
+  const [refreshPreview, setRefreshPreview] = useState(0);
   const joining = useRef(false);
-  const candidate = name.trim() || info?.suggestedName;
+  const localParticipants = info?.localParticipants ?? [];
+  const candidate = localSeat ? undefined : name.trim() || info?.suggestedName;
   const check = nameCheck?.name === name ? nameCheck : null;
   const duplicate = check !== null && 'available' in check && !check.available;
   const checkError = check && 'error' in check ? check.error : '';
+  const mayJoin = localSeat ? localParticipants.some(person => person.id === localSeat)
+    : Boolean(candidate && check && 'available' in check && check.available);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -179,7 +185,7 @@ export function SharedJoinPage({ token }: { token: string }) {
       else setInfo(result);
     }).catch(cause => { if (!abort.signal.aborted) setError(message(cause)); });
     return () => abort.abort();
-  }, [token]);
+  }, [token, refreshPreview]);
 
   useEffect(() => {
     if (!candidate) return;
@@ -198,19 +204,25 @@ export function SharedJoinPage({ token }: { token: string }) {
 
   async function accept(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (joining.current || !candidate || !check || !('available' in check) || !check.available) return;
+    if (joining.current || !mayJoin) return;
     joining.current = true;
     setBusy(true);
     setError('');
     try {
       if (!await beforeAction()) return;
       const { receiptId } = await requestJson<{ receiptId: string }>(
-        '/invitations/shared/accept', 'POST', { token, name });
+        '/invitations/shared/accept', 'POST', localSeat ? { token, localParticipantId: localSeat } : { token, name });
       window.location.replace('#/receipts/' + encodeURIComponent(receiptId));
     } catch (cause) {
       if (cause instanceof ApiError && cause.code === 'PARTICIPANT_NAME_ALREADY_EXISTS')
         setNameCheck({ name, available: false });
-      else setError(message(cause));
+      else {
+        setError(message(cause));
+        if (cause instanceof ApiError && cause.code === 'LOCAL_PARTICIPANT_UNAVAILABLE') {
+          setLocalSeat('');
+          setRefreshPreview(value => value + 1);
+        }
+      }
     } finally { joining.current = false; setBusy(false); }
   }
 
@@ -218,27 +230,38 @@ export function SharedJoinPage({ token }: { token: string }) {
     <ScreenTitle title="Присоединиться к счёту" onBack={() => { window.location.hash = '/'; }} />
     {info ? <form className={`${s.paper} ${s.fields} ${s.newReceiptCard}`} onSubmit={accept}>
       <div className={s.stack}><h2>{info.title}</h2><small>Создатель · {info.ownerName}</small></div>
-      <label>Ваше имя
-        <input value={name} maxLength={100} disabled={busy} required={!info.suggestedName}
-          placeholder={info.suggestedName || 'Ваше имя'} aria-invalid={duplicate || Boolean(checkError)}
-          aria-describedby="join-name-help join-name-status" onChange={event => {
-            setName(event.target.value);
+      {localParticipants.length > 0 && <label>Место в счёте
+        <select value={localSeat} disabled={busy} onChange={event => {
+          setLocalSeat(event.target.value);
+          setError('');
+        }}>
+          <option value="">Присоединиться под своим именем</option>
+          {localParticipants.map(person => <option key={person.id} value={person.id}>{person.name}</option>)}
+        </select>
+      </label>}
+      {localSeat ? <small>Позиции, которые владелец назначил этому месту, сохранятся.</small> : <>
+        <label>Ваше имя
+          <input value={name} maxLength={100} disabled={busy} required={!info.suggestedName}
+            placeholder={info.suggestedName || 'Ваше имя'} aria-invalid={duplicate || Boolean(checkError)}
+            aria-describedby="join-name-help join-name-status" onChange={event => {
+              setName(event.target.value);
+              setNameCheck(null);
+              setError('');
+            }} />
+        </label>
+        <small id="join-name-help">Под этим именем вас увидят другие участники</small>
+        <small id="join-name-status" role="status" className={duplicate || checkError ? s.error : undefined}>
+          {duplicate ? duplicateName :
+            checkError || (candidate && !check ? 'Проверяем имя…' :
+              info.suggestedName && 'Если оставить поле пустым, используем ' + info.suggestedName + '.')}
+        </small>
+        {checkError && <button className={s.link} type="button" onClick={() => {
             setNameCheck(null);
-            setError('');
-          }} />
-      </label>
-      <small id="join-name-help">Под этим именем вас увидят другие участники</small>
-      <small id="join-name-status" role="status" className={duplicate || checkError ? s.error : undefined}>
-        {duplicate ? duplicateName :
-          checkError || (candidate && !check ? 'Проверяем имя…' :
-            info.suggestedName && 'Если оставить поле пустым, используем ' + info.suggestedName + '.')}
-      </small>
-      {checkError && <button className={s.link} type="button" onClick={() => {
-        setNameCheck(null);
-        setRetryCheck(value => value + 1);
-      }}>Повторить проверку</button>}
-      <button className={s.primary} type="submit" disabled={busy || !candidate || !check || !('available' in check) || !check.available}>
-        {busy ? 'Присоединяемся…' : 'Присоединиться'}
+            setRetryCheck(value => value + 1);
+          }}>Повторить проверку</button>}
+      </>}
+      <button className={s.primary} type="submit" disabled={busy || !mayJoin}>
+        {busy ? 'Присоединяемся…' : localSeat ? 'Занять место' : 'Присоединиться'}
       </button>
     </form> : !error && <p role="status">Загружаем приглашение…</p>}
     {error && <p className={s.errorBox} role="alert">{error}</p>}
