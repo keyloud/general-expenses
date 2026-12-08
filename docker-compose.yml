@@ -20,6 +20,15 @@ services:
       ReverseProxy__KnownProxy: ${CADDY_PROXY_IP:-172.30.96.2}
       ConnectionStrings__Expenses: ${CONNECTION_STRING_EXPENSES:-Host=postgres;Port=5432;Database=${POSTGRES_DB:-general_expenses};Username=${POSTGRES_USER:-expenses};Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD};Timeout=5}
       Auth__KeysPath: /var/lib/porovnu/keys
+      Auth__TelegramClientId: ${TELEGRAM_LOGIN_CLIENT_ID:-}
+      Auth__TelegramClientSecret: ${TELEGRAM_LOGIN_CLIENT_SECRET:-}
+      Postbox__From: ${POSTBOX_FROM:-}
+      Postbox__User: ${POSTBOX_SMTP_USER:-}
+      Postbox__Password: ${POSTBOX_SMTP_PASSWORD:-}
+      Vk__CommunityId: ${VK_COMMUNITY_ID:-}
+      Vk__SendToken: ${VK_SEND_TOKEN:-}
+      Vk__CallbackSecret: ${VK_CALLBACK_SECRET:-}
+      Vk__Confirmation: ${VK_CONFIRMATION:-}
       Telegram__BotToken: ${TELEGRAM_BOT_TOKEN:-}
       Telegram__BotUsername: ${TELEGRAM_BOT_USERNAME:-porovnu_expenses_bot}
       Telegram__MiniAppUrl: https://${APP_DOMAIN:?Set APP_DOMAIN}/

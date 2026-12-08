@@ -60,6 +60,9 @@ nano .env
 | `TELEGRAM_BOT_USERNAME` | Имя без `@`. Передаётся в `Telegram__BotUsername` и в сборку React. После изменения пересоберите образ. |
 | `TELEGRAM_RUN_WORKERS` | `true` для приёма Telegram-команд и доставки итогов, `false` для изолированной проверки. |
 | `TELEGRAM_ADMIN_USER_ID` | Числовой Telegram ID администратора. Пустое значение отключает это право. |
+| `TELEGRAM_LOGIN_CLIENT_ID`, `TELEGRAM_LOGIN_CLIENT_SECRET` | Данные Login Widget из BotFather для входа с сайта. В Allowed URLs добавьте `https://porovnu.site` и `https://porovnu.site/signin-telegram`. [Telegram Login](https://core.telegram.org/bots/telegram-login) |
+| `POSTBOX_FROM`, `POSTBOX_SMTP_USER`, `POSTBOX_SMTP_PASSWORD` | Адрес отправителя на подтверждённом домене, ID API-ключа и его секретная часть. Приложение использует STARTTLS на порту 587. [Yandex Cloud Postbox](https://yandex.cloud/ru/docs/postbox/quickstart) |
+| `VK_COMMUNITY_ID`, `VK_SEND_TOKEN`, `VK_CALLBACK_SECRET`, `VK_CONFIRMATION` | ID сообщества VK, ключ доступа к сообщениям, секрет Callback API и его строка подтверждения. Укажите адрес `https://porovnu.site/api/notifications/vk/callback` и включите событие `message_new`. |
 | `TIMEWEB_API_KEY` | Ключ Timeweb AI Gateway, передаваемый только в API как `Timeweb__ApiKey`. [Управление ключами Timeweb](https://timeweb.cloud/docs/ai-gateway/manage) |
 | `PROXY_SUBNET`, `CADDY_PROXY_IP` | Меняйте вместе, если подсеть `172.30.96.0/28` пересекается с сетями хоста. API доверяет forwarded headers только с адреса Caddy. |
 
@@ -68,6 +71,8 @@ Compose задаёт `Production` и `Auth__KeysPath=/var/lib/porovnu/keys`. К�
 ## 4. Настроить DNS
 
 Добавьте `A`-запись для `APP_DOMAIN` с публичным IPv4 VPS. Добавляйте `AAAA` только при доступном снаружи IPv6 для этого же VPS. Caddy выпустит и будет продлевать сертификат при корректных DNS и доступных 80/443. [Документация доменов Timeweb](https://timeweb.cloud/docs/domains) · [Автоматический HTTPS в Caddy](https://caddyserver.com/docs/automatic-https)
+
+Для почтовых уведомлений подтвердите домен `porovnu.site` в Postbox, добавьте предложенные сервисом DNS-записи и разрешите VPS исходящее соединение к `postbox.cloud.yandex.net:587`. [Настройка Postbox](https://yandex.cloud/ru/docs/postbox/quickstart)
 
 ## 5. Собрать образ, применить миграции и запустить приложение
 
