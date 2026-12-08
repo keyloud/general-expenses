@@ -11,6 +11,7 @@ export type Receipt = {
   isCompleted: boolean;
   isPaid: boolean;
   canSelectForOthers: boolean;
+  payment?: { phone: string | null; bank: string | null; url: string | null } | null;
   category: ReceiptCategory | null;
   categorySource: 0 | 1;
   recognizedCategory: ReceiptCategory | null;

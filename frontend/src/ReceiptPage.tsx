@@ -18,7 +18,7 @@ const deliveryLabels: Record<ReceiptDeliveryStatus['status'], string> = {
   unavailable: 'Не отправлено · нет доступа к чату',
   sent: 'Отправлено',
   failed: 'Не отправлено · ошибка',
-  unlinked: 'Не отправлено · Telegram не привязан',
+  unlinked: 'Канал уведомлений не выбран',
   unknown: 'Статус отправки неизвестен',
 };
 
@@ -72,6 +72,7 @@ export function ReceiptPage({ receiptId, adminMode }: { receiptId: string; admin
   const [self, setSelf] = useState('');
   const [addingLocal, setAddingLocal] = useState(false);
   const [localName, setLocalName] = useState('');
+  const [attachment, setAttachment] = useState<{ target: string; participant: string } | null>(null);
   const [imported, setImported] = useState(0);
   const [tear, setTear] = useState(false);
   const adminEnabled = Boolean(receipt?.canSelectForOthers && adminMode);
@@ -95,7 +96,7 @@ export function ReceiptPage({ receiptId, adminMode }: { receiptId: string; admin
   const current = receipt.isCompleted ? me : selectable.find(person => person.id === active) ?? me ?? selectable[0];
   const managingLocal = owner && Boolean(current?.isLocal);
   const unclaimed = participants.filter(person => !person.joined && !person.finished && !person.isLocal);
-  const mayAddLocal = owner && !receipt.isCompleted && (participants.length === 0 || participants.some(person => !person.finished));
+  const mayAddLocal = admin && (participants.length === 0 || participants.some(person => !person.finished));
   const selectionLocked = receipt.isCompleted || Boolean(current?.finished);
   const confirmed = participants.filter(person => person.finished).length;
   const lastWithRemainder = current && !current.finished && confirmed === participants.length - 1 && result.unassigned > 0;
@@ -248,9 +249,20 @@ export function ReceiptPage({ receiptId, adminMode }: { receiptId: string; admin
         })}</div> : <p className={s.empty}>{owner ? 'Добавьте первую позицию' : 'Владелец пока не добавил позиции'}</p>}
       </section>
       {tab === 'photos' && <ReceiptPhotos receipt={receipt} />}
+      {receipt.isCompleted && me && tab === 'people' && <section className={`${s.paper} ${s.fields}`}>
+        <h2>{owner ? 'Итоги счёта' : 'Ваш итог'}</h2>
+        {(owner ? participants : [me]).map(person => <div key={person.id} className={s.stack}>
+          <strong>{person.name} — {money(result.totals[person.id] ?? 0)}</strong>
+          {items.filter(item => assignments[item.id]?.includes(person.id)).map(item =>
+            <small key={item.id}>{item.name}</small>)}
+        </div>)}
+        {receipt.payment?.bank && <p>Банк · {receipt.payment.bank}</p>}
+        {receipt.payment?.phone && <p>Телефон · <code>{receipt.payment.phone}</code></p>}
+        {receipt.payment?.url && <a className={s.primary} href={receipt.payment.url} target="_blank" rel="noreferrer">Перевести</a>}
+      </section>}
       <section className={s.stack} aria-label="Участники" hidden={tab !== 'people'}>
         {showDelivery && <small role="status">{deliveryError ? 'Не удалось загрузить статусы отправки.' :
-          delivery ? 'Автоматическая отправка в Telegram' : 'Проверяем отправку в Telegram…'}</small>}
+          delivery ? 'Статус уведомлений' : 'Проверяем отправку…'}</small>}
         {participants.length > 0 ? <div className={`${s.paper} ${s.perforatedList}`}>{participants.map(person => <div className={s.line} key={person.id}>
           <div className={s.row}>
           <span className={s.avatar}>{person.initial}</span>
@@ -260,9 +272,33 @@ export function ReceiptPage({ receiptId, adminMode }: { receiptId: string; admin
             {showDelivery && delivery?.participants[person.id] && <DeliveryStatus delivery={delivery.participants[person.id]} />}</div>
           <strong className={s.money}>{money(result.totals[person.id] ?? 0)}</strong>
           </div>
+          {owner && person.id !== me?.id && !receipt.isCompleted && <button className={s.link} type="button" disabled={busy}
+            onClick={() => {
+              if (window.confirm('Удалить «' + person.name + '» из счёта? Его позиции потребуется распределить заново.'))
+                void perform('/participants/' + encodeURIComponent(person.id), 'DELETE');
+            }}>Удалить участника</button>}
           {owner && person.isLocal && !receipt.isCompleted && <button className={s.link} type="button"
             aria-label={`Позиции участника «${person.name}»`} onClick={() => { setActive(person.id); setTab('items'); }}>
             {person.finished ? 'Посмотреть выбор' : 'Выбрать позиции'}</button>}
+          {admin && person.isLocal && participants.some(candidate => candidate.joined && candidate.id !== me?.id &&
+            !candidate.finished && !Object.values(assignments).some(ids => ids.includes(candidate.id))) &&
+            (attachment?.target === person.id ? <form className={s.fields} onSubmit={async event => {
+              event.preventDefault();
+              if (!attachment.participant) return;
+              if (await perform('/admin/participants/' + encodeURIComponent(person.id) + '/attach', 'POST',
+                { joiningParticipantId: attachment.participant })) setAttachment(null);
+            }}>
+              <label>Участник<select required disabled={busy} value={attachment.participant}
+                onChange={event => setAttachment({ target: person.id, participant: event.target.value })}>
+                <option value="">Выберите участника</option>
+                {participants.filter(candidate => candidate.joined && candidate.id !== me?.id && !candidate.finished &&
+                  !Object.values(assignments).some(ids => ids.includes(candidate.id))).map(candidate =>
+                  <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}
+              </select></label>
+              <button className={s.primary} type="submit" disabled={busy || !attachment.participant}>Привязать</button>
+              <button className={s.link} type="button" disabled={busy} onClick={() => setAttachment(null)}>Отмена</button>
+            </form> : <button className={s.link} type="button" disabled={busy}
+              onClick={() => setAttachment({ target: person.id, participant: '' })}>Привязать участника</button>)}
         </div>)}</div> : <p className={s.empty}>В чеке пока нет участников.</p>}
         {showDelivery && delivery?.summary && <DeliveryStatus delivery={delivery.summary} />}
         <div className={s.between}><small>Осталось разделить</small><strong>{money(result.unassigned)}</strong></div>
