@@ -4,9 +4,11 @@ import { Link2, Plus } from 'lucide-react';
 import { ScreenTitle } from './ui';
 import { useNotificationPermission } from './NotificationPermission';
 import { botUrl } from './telegramBot';
+import { EmailSignIn } from './EmailSignIn';
 import s from './App.module.css';
 
 const legacyStart = /^invite_([a-f0-9]{48})$/;
+const pendingTelegramInvite = 'porovnu.telegram-invitation';
 export const sharedInviteToken = /^(?:[A-Za-z0-9_-]{32}|[a-f0-9]{48})$/;
 
 function invitationPath(value: string) {
@@ -25,7 +27,15 @@ export function routeTelegramInvite(startParam: string | null) {
   const receipt = url.searchParams.get('receipt');
   const join = url.searchParams.get('join');
   const receiptPath = receipt && /^[a-zA-Z0-9-]+$/.test(receipt) ? '/receipts/' + receipt : null;
-  const path = signedInvitation ?? receiptPath ?? (join ? invitationPath('join_' + join) : null);
+  let browserInvite: string | null = null;
+  if (url.searchParams.get('notify') === 'telegram') {
+    try {
+      const saved = window.sessionStorage.getItem(pendingTelegramInvite);
+      window.sessionStorage.removeItem(pendingTelegramInvite);
+      if (saved && sharedInviteToken.test(saved)) browserInvite = '/join/' + saved;
+    } catch { /* Telegram can still sign the user in without an invitation. */ }
+  }
+  const path = signedInvitation ?? receiptPath ?? (join ? invitationPath('join_' + join) : null) ?? browserInvite;
   if (path) {
     url.searchParams.delete('receipt');
     url.searchParams.delete('join');
@@ -42,7 +52,7 @@ function message(cause: unknown) {
 export function IssueInvite({ receiptId }: { receiptId: string }) {
   const [token, setToken] = useState('');
   const [showLink, setShowLink] = useState(false);
-  const link = token ? botUrl + '?startapp=join_' + token : '';
+  const link = token ? new URL('/#/join/' + token, window.location.origin).href : '';
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState('');
   const active = useRef<AbortController | null>(null);
@@ -112,7 +122,9 @@ export function PasteInvite() {
       let path;
       try {
         const url = new URL(value.trim());
-        if (url.origin + url.pathname === botUrl) path = invitationPath(url.searchParams.get('start') ?? url.searchParams.get('startapp') ?? '');
+        if (url.origin === window.location.origin && /^#\/join\//.test(url.hash))
+          path = invitationPath('join_' + url.hash.slice(7));
+        else if (url.origin + url.pathname === botUrl) path = invitationPath(url.searchParams.get('start') ?? url.searchParams.get('startapp') ?? '');
       } catch { /* Показать подсказку под полем. */ }
       if (path) window.location.hash = path;
       else setError('Вставьте полную ссылку, полученную от владельца.');
@@ -155,10 +167,122 @@ export function JoinPage({ token }: { token: string }) {
 
 type SharedInvitation = { title: string; ownerName: string; suggestedName: string; joinedReceiptId: string | null;
   localParticipants?: { id: string; name: string }[] };
+
+type BrowserChannel = 'none' | 'telegram' | 'email' | 'vk';
+
+export function telegramLoginError() {
+  const status = new URLSearchParams(location.search).get('login');
+  if (status === 'telegram-unavailable') return 'Вход через Telegram пока недоступен.';
+  if (status === 'telegram-failed') return 'Не удалось войти через Telegram. Попробуйте ещё раз.';
+  return '';
+}
+
+export function BrowserJoinPage({ token, telegramLinked = false }: { token: string; telegramLinked?: boolean }) {
+  const [info, setInfo] = useState<SharedInvitation | null>(null);
+  const [name, setName] = useState('');
+  const [error, setError] = useState(telegramLoginError);
+  const [busy, setBusy] = useState(false);
+  const [channel, setChannel] = useState<BrowserChannel | ''>(() =>
+    telegramLinked && new URLSearchParams(location.search).get('notify') === 'telegram' ? 'telegram' : '');
+  const [emailVerified, setEmailVerified] = useState(false);
+  const [vkLink, setVkLink] = useState<{ code: string; url: string } | null>(null);
+  const [vkConnected, setVkConnected] = useState(false);
+  const ready = channel === 'none' || channel === 'telegram' && telegramLinked ||
+    channel === 'email' && emailVerified || channel === 'vk' && vkConnected;
+  useEffect(() => {
+    const abort = new AbortController();
+    requestJson<SharedInvitation>('/invitations/shared/preview', 'POST', { token }, abort.signal)
+      .then(result => {
+        if (abort.signal.aborted) return;
+        if (result.joinedReceiptId) window.location.replace('#/receipts/' + encodeURIComponent(result.joinedReceiptId));
+        else setInfo(result);
+      }).catch(cause => { if (!abort.signal.aborted) setError(message(cause)); });
+    return () => abort.abort();
+  }, [token]);
+
+  async function join(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !ready || !name.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      await requestJson('/auth/guest', 'POST');
+      const { receiptId } = await requestJson<{ receiptId: string }>(
+        '/invitations/shared/accept', 'POST', { token, name, notificationChannel: channel });
+      window.location.replace('#/receipts/' + encodeURIComponent(receiptId));
+      window.location.reload();
+    } catch (cause) {
+      setError(message(cause));
+      setBusy(false);
+    }
+  }
+
+  async function connectVk() {
+    setBusy(true);
+    setError('');
+    try {
+      await requestJson('/auth/guest', 'POST');
+      setVkLink(await requestJson('/notifications/vk/link', 'POST'));
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
+
+  async function verifyVk() {
+    setBusy(true);
+    setError('');
+    try {
+      const { connected } = await requestJson<{ connected: boolean }>('/notifications/vk/link');
+      setVkConnected(connected);
+      if (!connected) setError('Отправьте код в чат сообщества ВКонтакте и повторите проверку.');
+    } catch (cause) { setError(message(cause)); }
+    finally { setBusy(false); }
+  }
+
+  return <main className={s.page}>
+    <ScreenTitle title="Приглашение к счёту" onBack={() => { window.location.href = '/'; }} />
+    {info && <section className={`${s.paper} ${s.fields} ${s.newReceiptCard}`}>
+      <div className={s.stack}><h2>{info.title}</h2><small>Создатель · {info.ownerName}</small></div>
+      <label>Куда прислать итог?
+        <select value={channel} disabled={busy} onChange={event => {
+          setChannel(event.target.value as BrowserChannel | '');
+          setError('');
+        }}>
+          <option value="">Выберите способ</option>
+          <option value="telegram">Telegram</option>
+          <option value="email">Электронная почта</option>
+          <option value="vk">ВКонтакте</option>
+          <option value="none">Без уведомлений</option>
+        </select>
+      </label>
+      {channel === 'telegram' && !telegramLinked && <a className={s.primary}
+        href="/api/auth/telegram-web?invited=true" onClick={() => {
+          try { window.sessionStorage.setItem(pendingTelegramInvite, token); }
+          catch { /* Browser storage can be disabled. */ }
+        }}>Подключить Telegram</a>}
+      {channel === 'email' && !emailVerified && <EmailSignIn onSignedIn={() => setEmailVerified(true)} />}
+      {channel === 'vk' && !vkConnected && (vkLink ? <>
+        <label>Отправьте этот код в чат сообщества
+          <input value={vkLink.code} readOnly onFocus={event => event.currentTarget.select()} />
+        </label>
+        <a className={s.link} href={vkLink.url} target="_blank" rel="noreferrer">Открыть ВКонтакте</a>
+        <button className={s.secondary} type="button" disabled={busy} onClick={verifyVk}>Проверить подключение</button>
+      </> : <button className={s.secondary} type="button" disabled={busy} onClick={connectVk}>Подключить ВКонтакте</button>)}
+      {ready && <form className={s.fields} onSubmit={join}><label>Ваше имя
+        <input autoComplete="nickname" value={name} onChange={event => setName(event.target.value)}
+        maxLength={100} disabled={busy} required /></label>
+      <button className={s.primary} disabled={busy || !name.trim()}>
+        {busy ? 'Присоединяемся…' : 'Присоединиться'}
+      </button>
+      </form>}
+    </section>}
+    {!info && !error && <p role="status">Загружаем приглашение…</p>}
+    {error && <p className={s.errorBox} role="alert">{error}</p>}
+  </main>;
+}
 type NameCheck = { name: string; available: boolean } | { name: string; error: string };
 const duplicateName = 'Участник с таким именем уже есть. Укажите другое имя';
 
-export function SharedJoinPage({ token }: { token: string }) {
+export function SharedJoinPage({ token, adminMode }: { token: string; adminMode: boolean }) {
   const { beforeAction } = useNotificationPermission();
   const [info, setInfo] = useState<SharedInvitation | null>(null);
   const [name, setName] = useState('');
@@ -169,7 +293,7 @@ export function SharedJoinPage({ token }: { token: string }) {
   const [localSeat, setLocalSeat] = useState('');
   const [refreshPreview, setRefreshPreview] = useState(0);
   const joining = useRef(false);
-  const localParticipants = info?.localParticipants ?? [];
+  const localParticipants = adminMode ? info?.localParticipants ?? [] : [];
   const candidate = localSeat ? undefined : name.trim() || info?.suggestedName;
   const check = nameCheck?.name === name ? nameCheck : null;
   const duplicate = check !== null && 'available' in check && !check.available;

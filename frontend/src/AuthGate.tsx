@@ -2,12 +2,13 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { ApiError, requestJson } from './api';
 import { UserRound } from 'lucide-react';
 import { Actions } from './ui';
-import { routeTelegramInvite } from './Invitations';
+import { BrowserJoinPage, routeTelegramInvite, sharedInviteToken, telegramLoginError } from './Invitations';
 import { NotificationPermissionProvider, type WriteAccess } from './NotificationPermission';
 import { botUrl } from './telegramBot';
+import { EmailSignIn } from './EmailSignIn';
 import s from './App.module.css';
 
-type User = { id: string; name: string; username: string | null; isLocal: boolean; canSelectForOthers: boolean;
+type User = { id: string; name: string; username: string | null; isLocal: boolean; isGuest: boolean; telegramNotifications: boolean; canSelectForOthers: boolean;
   writeAccess: WriteAccess; startParam: string | null };
 declare global {
   interface Window {
@@ -58,7 +59,7 @@ async function enter(): Promise<User> {
 export function AuthGate({ children }: { children: (user: User, adminMode: boolean) => ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(telegramLoginError);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [adminModeUser, setAdminModeUser] = useState(() => {
@@ -84,6 +85,7 @@ export function AuthGate({ children }: { children: (user: User, adminMode: boole
   }, []);
   useEffect(() => {
     let active = true;
+    if (!inTelegram) routeTelegramInvite(null);
     initialLogin ??= enter();
     initialLogin.then(value => {
       if (!active) return;
@@ -140,10 +142,12 @@ export function AuthGate({ children }: { children: (user: User, adminMode: boole
         <button disabled={busy} type="button" onClick={logout}>Выйти</button>
       </>}</Actions></header>
     {error && <p className={s.errorBox} role="alert">{error}</p>}
-    <NotificationPermissionProvider key={user.id} userId={user.id} access={user.writeAccess} local={user.isLocal}>
+    <NotificationPermissionProvider key={user.id} userId={user.id} access={user.writeAccess} local={!user.telegramNotifications}>
       {children(user, adminMode)}
     </NotificationPermissionProvider>
   </>;
+  const join = window.location.hash.startsWith('#/join/') ? window.location.hash.slice(7) : '';
+  if (!loading && !inTelegram && sharedInviteToken.test(join)) return <BrowserJoinPage key={join} token={join} />;
   return <main className={s.page}>
     <a className={s.brand} href="#/">
       <img src="/brand/logo.png" alt="Поровну" width={180} height={60} />
@@ -153,8 +157,9 @@ export function AuthGate({ children }: { children: (user: User, adminMode: boole
       {loading ? <p role="status">Проверяем вход…</p> : <>
         {inTelegram ? <><p>Для повторного входа закройте Mini App и откройте его заново.</p>
           <button className={s.addButton} onClick={() => window.location.reload()}>Повторить подключение</button></> :
-          <><p>{localDevelopment ? 'Откройте приложение через Telegram или войдите в локальный аккаунт разработчика.' : 'Откройте приложение кнопкой меню в чате с ботом.'}</p>
-            <a className={s.backLink} href={botUrl} target="_blank" rel="noreferrer">Перейти к боту ↗</a>
+          <><EmailSignIn onSignedIn={setUser} />
+            <a className={s.backLink} href="/api/auth/telegram-web">Войти через Telegram</a>
+            <a className={s.backLink} href={botUrl} target="_blank" rel="noreferrer">Открыть в боте ↗</a>
             {localDevelopment && <details className={s.localLogin}><summary>Локальная разработка</summary>
               <form onSubmit={localLogin}>
                 <label htmlFor="local-key">Ключ локального входа</label>

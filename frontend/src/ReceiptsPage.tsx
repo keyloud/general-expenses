@@ -11,7 +11,7 @@ import { CategoryPicker, CategoryTag, type ReceiptCategory } from './ReceiptCate
 import { useNotificationPermission } from './NotificationPermission';
 import s from './App.module.css';
 
-export function ReceiptsPage() {
+export function ReceiptsPage({ guest = false }: { guest?: boolean }) {
   const [receipts, setReceipts] = useState<ReceiptSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -31,7 +31,7 @@ export function ReceiptsPage() {
   const reload = () => setRefresh(n => n + 1);
   return <main className={s.page}>
     <ScreenTitle title="Мои счета" action={<RefreshButton label="Обновить список" busy={loading} onClick={reload} />} />
-    <a className={s.primary} href="#/new"><Plus /> Создать счёт</a>
+    {!guest && <a className={s.primary} href="#/new"><Plus /> Создать счёт</a>}
     {loading && !receipts.length && <p role="status">Загружаем счета…</p>}
     {error && <div className={s.errorBox} role="alert">{error} <button className={s.link} onClick={reload}>Повторить</button></div>}
     {!loading && !error && !receipts.length && <p className={s.empty}>У вас пока нет счетов</p>}
