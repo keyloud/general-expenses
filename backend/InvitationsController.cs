@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Authorization;
 
 namespace GeneralExpenses.Api;
 
@@ -17,9 +18,11 @@ public sealed class InvitationsController(InvitationStore invites) : ControllerB
         Execute(() => invites.RotateShared(receiptId, input.Token, ct));
 
     [HttpPost("api/invitations/shared/preview")]
+    [AllowAnonymous]
     [EnableRateLimiting("receipt-invitations")]
     public Task<ActionResult<SharedInvitationInfo>> PreviewShared(InvitationCode input, CancellationToken ct) =>
-        Execute(() => invites.PreviewShared(input.Token, ct));
+        Execute(() => User.Identity?.IsAuthenticated == true
+            ? invites.PreviewShared(input.Token, ct) : invites.PreviewShared(input.Token, ct, anonymous: true));
 
     [HttpPost("api/invitations/shared/name")]
     [EnableRateLimiting("receipt-invitations")]

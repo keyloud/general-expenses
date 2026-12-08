@@ -13,6 +13,11 @@ public sealed class ReceiptController(ReceiptStore store) : ControllerBase
         Execute(() => store.ReopenAsync(receiptId, version, HttpContext.RequestAborted));
     [HttpPost("participants/local")] public Task<ActionResult<ReceiptDto>> AddLocalParticipant(string receiptId, LocalParticipantRequest request, CancellationToken ct) =>
         Execute(() => store.AddLocalParticipantAsync(receiptId, request, ct));
+    [HttpDelete("participants/{personId}")] public Task<ActionResult<ReceiptDto>> RemoveParticipant(string receiptId, string personId, [FromBody] ChangeRequest version, CancellationToken ct) =>
+        Execute(() => store.RemoveParticipantAsync(receiptId, personId, version, ct));
+    [HttpPost("admin/participants/{personId}/attach")]
+    public Task<ActionResult<ReceiptDto>> AttachParticipant(string receiptId, string personId, AttachParticipantRequest request, CancellationToken ct) =>
+        Execute(() => store.AttachParticipantAsync(receiptId, personId, request, ct));
     [HttpPost("participants/local/{personId}/finish")] public Task<ActionResult<ReceiptDto>> FinishLocalParticipant(string receiptId, string personId, ChangeRequest version, CancellationToken ct) =>
         Execute(() => store.ConfirmLocalParticipantAsync(receiptId, personId, version, true, ct));
     [HttpPost("participants/local/{personId}/reopen")] public Task<ActionResult<ReceiptDto>> ReopenLocalParticipant(string receiptId, string personId, ChangeRequest version, CancellationToken ct) =>

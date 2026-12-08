@@ -12,6 +12,7 @@ public record ReceiptItem(string Id, string Name, string Detail, long Amount, in
 public record ReceiptTotals(Dictionary<string, long> Totals, long Unassigned, long Total); // 	Суммы участников, нераспределённый остаток и общий итог
 public record ReceiptDeliveryStatus(string Status, bool IsSummary = false);
 public record AdminDeliveryDto(Dictionary<string, ReceiptDeliveryStatus> Participants, ReceiptDeliveryStatus? Summary);
+public record ReceiptPayment(string? Phone, string? Bank, string? Url);
 ///
 public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
     Dictionary<string, string[]> Assignments, ReceiptTotals Result, long Revision,
@@ -22,6 +23,7 @@ public record ReceiptDto(Participant[] Participants, ReceiptItem[] Items,
     public bool IsCompleted => Items.Length > 0 && Participants.Length > 0 && Result.Unassigned == 0 && Participants.All(p => p.Finished);
     public bool IsPaid => IsCompleted;
     public bool CanRequestAdminSettlement { get; init; }
+    public ReceiptPayment? Payment { get; init; }
     public ReceiptCategory? Category { get; init; }
     public ReceiptCategorySource CategorySource { get; init; }
     public ReceiptCategory? RecognizedCategory { get; init; }
@@ -34,6 +36,10 @@ public class ChangeRequest
 {
     [Required] public string? InstanceId { get; init; }
     [Required, Range(0, long.MaxValue)] public long? Revision { get; init; }
+}
+public sealed class AttachParticipantRequest : ChangeRequest
+{
+    [Required, StringLength(64)] public string JoiningParticipantId { get; init; } = "";
 }
 public sealed class LocalParticipantRequest : ChangeRequest
 {

@@ -7,9 +7,25 @@ public sealed class UserEntity
     public long Id { get; set; }
     public string Name { get; set; } = "";
     public string? Username { get; set; }
+    public string? Email { get; set; }
     public TelegramWriteAccess WriteAccess { get; set; }
     public DateTimeOffset? WriteAccessObservedAt { get; set; }
     public DateTimeOffset? WriteAccessChangedAt { get; set; }
+}
+
+public sealed class EmailChallenge
+{
+    public string Email { get; set; } = "";
+    public string ProtectedCode { get; set; } = "";
+    public DateTimeOffset SentAt { get; set; }
+    public int Attempts { get; set; }
+}
+public sealed class VkNotificationLink
+{
+    public long UserId { get; set; }
+    public string TokenHash { get; set; } = "";
+    public long? RecipientId { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
 }
 
 public enum TelegramWriteAccess { Unknown, Allowed, Unavailable }
@@ -69,6 +85,8 @@ public sealed class ParticipantEntity
     public string? InviteHash { get; set; }
     public bool JoinedBySharedLink { get; set; }
     public bool AddedLocally { get; set; }
+    public string? NotificationChannel { get; set; }
+    public long? VkRecipientId { get; set; }
     public DateTimeOffset? InviteExpiresAt { get; set; }
     public string ReceiptId { get; set; } = "demo";
     public string Id { get; set; } = "";
@@ -107,6 +125,8 @@ public sealed class ReceiptMessage
     public required string ReceiptId { get; set; }
     public long ChatId { get; set; }
     public required string Text { get; set; }
+    public string? EmailAddress { get; set; }
+    public long? VkRecipientId { get; set; }
     public string? ParseMode { get; set; }
     public string? PaymentUrl { get; set; }
     public string? OwnerLink { get; set; }

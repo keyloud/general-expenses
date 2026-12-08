@@ -12,7 +12,7 @@ public record SharedInvitationInfo(string Title, string OwnerName, string Sugges
 public record SharedLocalParticipant(string Id, string Name);
 public record SharedInvitationMessage(string Title, string OwnerName);
 public record SharedInvitationName(string Token, string? Name);
-public record SharedInvitationJoin(string Token, string? Name, string? LocalParticipantId = null);
+public record SharedInvitationJoin(string Token, string? Name, string? LocalParticipantId = null, string? NotificationChannel = null);
 public record SharedNameAvailability(bool Available);
 
 public sealed partial class InvitationStore
@@ -67,16 +67,16 @@ public sealed partial class InvitationStore
         return new(receipt.Title, await OwnerName(receipt, ct));
     }
 
-    public async Task<SharedInvitationInfo> PreviewShared(string token, CancellationToken ct)
+    public async Task<SharedInvitationInfo> PreviewShared(string token, CancellationToken ct, bool anonymous = false)
     {
         var receipt = await FindShared(token).AsNoTracking().Include(r => r.Participants).SingleOrDefaultAsync(ct)
             ?? throw Unavailable();
-        if (AlreadyHasAccess(receipt))
+        if (!anonymous && AlreadyHasAccess(receipt))
             return new(receipt.Title, "", "", receipt.Id, []);
         EnsureOpen(receipt);
-        var local = receipt.Participants.Where(p => p.AddedLocally && p.UserId == null).OrderBy(p => p.Position)
+        var local = receipt.Participants.Where(p => !anonymous && current.CanSelectForOthers && p.AddedLocally && p.UserId == null).OrderBy(p => p.Position)
             .Select(p => new SharedLocalParticipant(p.Id, p.Name)).ToArray();
-        return new(receipt.Title, await OwnerName(receipt, ct), await SuggestedName(ct), null, local);
+        return new(receipt.Title, await OwnerName(receipt, ct), anonymous || current.IsGuest ? "" : await SuggestedName(ct), null, local);
     }
 
     public async Task<SharedNameAvailability> CheckSharedName(SharedInvitationName input, CancellationToken ct)
@@ -85,7 +85,7 @@ public sealed partial class InvitationStore
             ?? throw Unavailable();
         if (AlreadyHasAccess(receipt)) return new(true);
         EnsureOpen(receipt);
-        var name = ParticipantNames.Resolve(input.Name, await SuggestedName(ct));
+        var name = ParticipantNames.Resolve(input.Name, current.IsGuest ? null : await SuggestedName(ct));
         return new(!ParticipantNames.Exists(receipt.Participants.Select(p => p.Name), name));
     }
 
@@ -105,7 +105,8 @@ public sealed partial class InvitationStore
         EnsureOpen(receipt);
         if (input.LocalParticipantId is { } participantId)
         {
-            if (current.Id <= 0) throw new ReceiptException(403, "Примите приглашение из своего Telegram-аккаунта.");
+            if (current.Id <= 0 || !current.CanSelectForOthers)
+                throw new ReceiptException(403, "Привязка места доступна администратору.");
             var participant = receipt.Participants.SingleOrDefault(p => p.Id == participantId && p.AddedLocally && p.UserId == null)
                 ?? throw new ReceiptException(409, "Это место больше недоступно. Выберите другое место или войдите под своим именем.",
                     "LOCAL_PARTICIPANT_UNAVAILABLE");
@@ -117,9 +118,29 @@ public sealed partial class InvitationStore
         }
         else
         {
-            var name = ParticipantNames.Resolve(input.Name, await SuggestedName(ct));
-            if (ParticipantNames.Exists(receipt.Participants.Select(p => p.Name), name))
-                throw new ReceiptException(409, ParticipantNames.Duplicate, ParticipantNames.DuplicateCode);
+            var name = ParticipantNames.Resolve(input.Name,
+                current.IsGuest || input.NotificationChannel != null ? null : await SuggestedName(ct));
+            var existingNames = receipt.Participants.Select(p => p.Name).ToArray();
+            if (ParticipantNames.Exists(existingNames, name))
+            {
+                if (!current.IsGuest)
+                    throw new ReceiptException(409, ParticipantNames.Duplicate, ParticipantNames.DuplicateCode);
+                var baseName = name;
+                for (var copy = 2; ParticipantNames.Exists(existingNames, name); copy++)
+                {
+                    var suffix = $" ({copy})";
+                    var length = Math.Min(baseName.Length, 100 - suffix.Length);
+                    if (char.IsHighSurrogate(baseName[length - 1])) length--;
+                    name = baseName[..length].TrimEnd() + suffix;
+                }
+            }
+            if (current.IsGuest)
+            {
+                var guestId = current.Id;
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"""INSERT INTO users ("Id", "Name") VALUES ({guestId}, {name}) ON CONFLICT ("Id") DO NOTHING""", ct);
+            }
+            var vkRecipient = await ResolveNotification(input.NotificationChannel, ct);
             receipt.Participants.Add(new ParticipantEntity
             {
                 ReceiptId = id,
@@ -128,6 +149,8 @@ public sealed partial class InvitationStore
                 Initial = InitialForName(name),
                 Position = receipt.Participants.Select(p => p.Position).DefaultIfEmpty(-1).Max() + 1,
                 UserId = current.Id,
+                NotificationChannel = input.NotificationChannel,
+                VkRecipientId = vkRecipient,
                 JoinedBySharedLink = true
             });
         }
@@ -136,6 +159,23 @@ public sealed partial class InvitationStore
         await tx.CommitAsync(ct);
         if (updates is not null) await updates.PublishAsync(id);
         return new(id, receipt.Title);
+    }
+
+    private async Task<long?> ResolveNotification(string? channel, CancellationToken ct)
+    {
+        switch (channel)
+        {
+            case null or "none": return null;
+            case "telegram" when current.Id > 0: return null;
+            case "email" when !current.IsGuest &&
+                await db.Users.AnyAsync(u => u.Id == current.Id && u.Email != null, ct): return null;
+            case "vk":
+                var recipient = await db.VkNotificationLinks.Where(x => x.UserId == current.Id)
+                    .Select(x => x.RecipientId).SingleOrDefaultAsync(ct);
+                if (recipient != null) return recipient;
+                break;
+        }
+        throw new ReceiptException(400, "Подтвердите выбранный канал уведомлений или продолжите без уведомлений.");
     }
 
     internal static string InitialForName(string name)
@@ -153,8 +193,8 @@ public sealed partial class InvitationStore
 
     private async Task<string> SuggestedName(CancellationToken ct)
     {
-        if (current.Id <= 0)
-            throw new ReceiptException(403, "Примите приглашение из своего Telegram-аккаунта.");
+        if (current.Id == -1)
+            throw new ReceiptException(403, "Войдите, чтобы присоединиться.");
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == current.Id, ct)
             ?? throw new ReceiptException(403, "Войдите в Telegram, чтобы присоединиться.");
         return ParticipantNames.Normalize(user.Username) ?? ParticipantNames.Normalize(user.Name) ?? "";

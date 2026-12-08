@@ -5,6 +5,8 @@ namespace GeneralExpenses.Api.Data;
 public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> options) : DbContext(options)
 {
     public DbSet<UserEntity> Users => Set<UserEntity>();
+    public DbSet<EmailChallenge> EmailChallenges => Set<EmailChallenge>();
+    public DbSet<VkNotificationLink> VkNotificationLinks => Set<VkNotificationLink>();
     public DbSet<ReceiptMessage> Messages => Set<ReceiptMessage>();
     public DbSet<ReceiptDelivery> Deliveries => Set<ReceiptDelivery>();
     public DbSet<ReceiptEntity> Receipts => Set<ReceiptEntity>();
@@ -30,6 +32,7 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         message.ToTable("receipt_messages");
         message.HasOne<ReceiptEntity>().WithMany().HasForeignKey(m => m.ReceiptId);
         message.HasIndex(m => m.NextAttempt);
+        message.Property(m => m.EmailAddress).HasMaxLength(254);
         var delivery = model.Entity<ReceiptDelivery>();
         delivery.ToTable("receipt_deliveries").HasKey(d => new { d.ReceiptId, d.ChatId });
         delivery.HasOne<ReceiptEntity>().WithMany().HasForeignKey(d => d.ReceiptId);
@@ -41,9 +44,18 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         user.Property(x => x.Id).ValueGeneratedNever();
         user.Property(x => x.Name).HasMaxLength(256);
         user.Property(x => x.Username).HasMaxLength(64);
+        user.Property(x => x.Email).HasMaxLength(254);
+        user.HasIndex(x => x.Email).IsUnique();
         user.Property(x => x.WriteAccess).HasDefaultValue(TelegramWriteAccess.Unknown);
         // Старые счета принадлежат этому аккаунту, а не первому посетителю Telegram.
         user.HasData(new UserEntity { Id = -1, Name = "Локальный разработчик" });
+        var challenge = model.Entity<EmailChallenge>();
+        challenge.ToTable("email_challenges").HasKey(x => x.Email);
+        challenge.Property(x => x.Email).HasMaxLength(254);
+        var vk = model.Entity<VkNotificationLink>();
+        vk.ToTable("vk_notification_links").HasKey(x => x.UserId);
+        vk.Property(x => x.TokenHash).HasMaxLength(64);
+        vk.HasIndex(x => x.TokenHash).IsUnique();
 
         var receipt = model.Entity<ReceiptEntity>();
         receipt.Property(x => x.OwnerUserId).HasDefaultValue(-1L);
@@ -66,6 +78,7 @@ public sealed class ExpensesDbContext(DbContextOptions<ExpensesDbContext> option
         person.HasOne<UserEntity>().WithMany().HasForeignKey(x => x.UserId).OnDelete(DeleteBehavior.Restrict);
         person.HasIndex(x => new { x.ReceiptId, x.UserId }).IsUnique();
         person.Property(x => x.InviteHash).HasMaxLength(64);
+        person.Property(x => x.NotificationChannel).HasMaxLength(10);
         person.HasIndex(x => x.InviteHash).IsUnique();
         person.ToTable("participants"); // Настраиваем таблицу participants
         person.HasKey(x => new { x.ReceiptId, x.Id }); // Настраиваем составной первичный ключ, состоящий из ReceiptId и Id

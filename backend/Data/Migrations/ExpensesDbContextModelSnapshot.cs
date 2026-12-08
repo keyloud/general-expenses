@@ -55,6 +55,27 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.ToTable("deleted_receipts", (string)null);
                 });
 
+            modelBuilder.Entity("GeneralExpenses.Api.Data.EmailChallenge", b =>
+                {
+                    b.Property<string>("Email")
+                        .HasMaxLength(254)
+                        .HasColumnType("character varying(254)");
+
+                    b.Property<int>("Attempts")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ProtectedCode")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("SentAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Email");
+
+                    b.ToTable("email_challenges", (string)null);
+                });
+
             modelBuilder.Entity("GeneralExpenses.Api.Data.ItemEntity", b =>
                 {
                     b.Property<string>("ReceiptId")
@@ -145,10 +166,17 @@ namespace GeneralExpenses.Api.Data.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<string>("NotificationChannel")
+                        .HasMaxLength(10)
+                        .HasColumnType("character varying(10)");
+
                     b.Property<int>("Position")
                         .HasColumnType("integer");
 
                     b.Property<long?>("UserId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("VkRecipientId")
                         .HasColumnType("bigint");
 
                     b.HasKey("ReceiptId", "Id");
@@ -287,6 +315,10 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.Property<long>("ChatId")
                         .HasColumnType("bigint");
 
+                    b.Property<string>("EmailAddress")
+                        .HasMaxLength(254)
+                        .HasColumnType("character varying(254)");
+
                     b.Property<DateTimeOffset>("NextAttempt")
                         .HasColumnType("timestamp with time zone");
 
@@ -306,6 +338,9 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.Property<string>("Text")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<long?>("VkRecipientId")
+                        .HasColumnType("bigint");
 
                     b.HasKey("Id");
 
@@ -354,6 +389,10 @@ namespace GeneralExpenses.Api.Data.Migrations
                     b.Property<long>("Id")
                         .HasColumnType("bigint");
 
+                    b.Property<string>("Email")
+                        .HasMaxLength(254)
+                        .HasColumnType("character varying(254)");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(256)
@@ -376,6 +415,9 @@ namespace GeneralExpenses.Api.Data.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("Email")
+                        .IsUnique();
+
                     b.ToTable("users", (string)null);
 
                     b.HasData(
@@ -385,6 +427,33 @@ namespace GeneralExpenses.Api.Data.Migrations
                             Name = "Локальный разработчик",
                             WriteAccess = 0
                         });
+                });
+
+            modelBuilder.Entity("GeneralExpenses.Api.Data.VkNotificationLink", b =>
+                {
+                    b.Property<long>("UserId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("UserId"));
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long?>("RecipientId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("UserId");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.ToTable("vk_notification_links", (string)null);
                 });
 
             modelBuilder.Entity("GeneralExpenses.Api.Data.AssignmentEntity", b =>

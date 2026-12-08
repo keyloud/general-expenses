@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 
 namespace GeneralExpenses.Api.Auth;
@@ -15,10 +16,58 @@ namespace GeneralExpenses.Api.Auth;
 public sealed class AuthController(ExpensesDbContext db, IConfiguration configuration, ICurrentUser current,
     IWebHostEnvironment environment) : ControllerBase
 {
+    internal static long NewBrowserId()
+    {
+        long id;
+        do { id = BitConverter.ToInt64(RandomNumberGenerator.GetBytes(sizeof(long))) | long.MinValue; }
+        while (id == -1);
+        return id;
+    }
+
     [HttpGet("me")]
     public async Task<IActionResult> Me(CancellationToken ct)
     {
         return await Account(current.Id, null, ct);
+    }
+
+    [AllowAnonymous, HttpPost("guest")]
+    [EnableRateLimiting("receipt-invitations")]
+    public async Task<IActionResult> Guest()
+    {
+        // Establish the cookie before joining so a lost join response can safely be retried.
+        if (User.Identity?.IsAuthenticated != true)
+        {
+            await SignIn(NewBrowserId(), guest: true);
+        }
+        return Ok(new { ready = true });
+    }
+
+    [AllowAnonymous, HttpGet("telegram-web")]
+    public IActionResult TelegramWeb(bool invited = false)
+    {
+        if (!TelegramWebLogin.Enabled(configuration))
+            return Redirect(invited ? "/?notify=telegram&login=telegram-unavailable" : "/?login=telegram-unavailable");
+        return Challenge(new AuthenticationProperties { RedirectUri = invited ? "/?notify=telegram" : "/" },
+            TelegramWebLogin.SchemeName);
+    }
+
+    [AllowAnonymous, HttpPost("email/send"), EnableRateLimiting("email-sign-in")]
+    public async Task<IActionResult> SendEmail(EmailLoginRequest input, [FromServices] EmailLogin login, CancellationToken ct)
+    {
+        try { await login.Send(input.Email, ct); return Ok(new { sent = true }); }
+        catch (ReceiptException error) { return Problem(statusCode: error.Status, title: error.Message); }
+    }
+
+    [AllowAnonymous, HttpPost("email/verify"), EnableRateLimiting("email-sign-in")]
+    public async Task<IActionResult> VerifyEmail(EmailLoginRequest input, [FromServices] EmailLogin login, CancellationToken ct)
+    {
+        try
+        {
+            var id = await login.Verify(input.Email, input.Code, ct);
+            await SignIn(id);
+            return await Account(id, null, ct, guest: false);
+        }
+        catch (ReceiptException error) { return Problem(statusCode: error.Status, title: error.Message); }
     }
 
     [AllowAnonymous, HttpPost("telegram")]
@@ -62,12 +111,13 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
         return await Account(-1, null, ct);
     }
 
-    private async Task<IActionResult> Account(long userId, string? startParam, CancellationToken ct)
+    private async Task<IActionResult> Account(long userId, string? startParam, CancellationToken ct, bool? guest = null)
     {
         var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId, ct);
         return user is null ? Unauthorized() : Ok(new
         {
-            id = user.Id.ToString(), user.Name, user.Username, isLocal = user.Id == -1,
+            id = user.Id.ToString(), user.Name, user.Username, isLocal = user.Id == -1, isGuest = guest ?? current.IsGuest,
+            telegramNotifications = user.Id > 0,
             canSelectForOthers = CurrentUser.HasAdminAccess(configuration, user.Id),
             writeAccess = user.WriteAccess.ToString().ToLowerInvariant(), startParam
         });
@@ -80,11 +130,19 @@ public sealed class AuthController(ExpensesDbContext db, IConfiguration configur
         return Ok(new { signedOut = true });
     }
 
-    private Task SignIn(long id) => HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
-        new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, id.ToString())],
+    private Task SignIn(long id, bool guest = false) => HttpContext.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
+        new ClaimsPrincipal(new ClaimsIdentity(AuthClaims(id, guest),
             CookieAuthenticationDefaults.AuthenticationScheme)),
-        new AuthenticationProperties { IsPersistent = false });
+        new AuthenticationProperties { IsPersistent = guest, ExpiresUtc = guest ? DateTimeOffset.UtcNow.AddDays(90) : null });
+
+    private static List<Claim> AuthClaims(long id, bool guest)
+    {
+        var claims = new List<Claim> { new(ClaimTypes.NameIdentifier, id.ToString()) };
+        if (guest) claims.Add(new("porovnu:guest", "true"));
+        return claims;
+    }
 }
 
 public sealed class TelegramLogin { [Required, StringLength(16384)] public string? InitData { get; init; } }
 public sealed class LocalLogin { [Required, StringLength(256)] public string? Key { get; init; } }
+public sealed record EmailLoginRequest([property: StringLength(254)] string? Email, [property: StringLength(6)] string? Code = null);

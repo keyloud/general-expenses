@@ -23,6 +23,22 @@ public static class SettlementMessages
     private static string MoneyValue(long kopecks) => (kopecks / 100m).ToString("N2", Russian);
     private static string Money(long kopecks) => MoneyValue(kopecks) + " ₽";
     public static string TransferAmount(long kopecks) => (kopecks / 100m).ToString("F2", Russian);
+    internal static (string Title, string Body) ForEmail(Personal? personal, Summary? summary)
+    {
+        static IEnumerable<string> Lines(IEnumerable<Position> positions) => positions.Select(p =>
+            p.Name + (p.Quantity is null ? "" : " · " + p.Quantity) + " — " + Money(p.Amount));
+        if (personal is not null)
+        {
+            var lines = new List<string> { personal.Participant, "Ваша доля — " + Money(personal.Amount), "" };
+            lines.AddRange(Lines(personal.Positions));
+            if (personal.Payment is { } payment)
+                lines.AddRange(["", "Получатель — " + payment.Recipient, payment.Bank ?? "", payment.Phone ?? ""]);
+            return ("Расчёт по счёту «" + personal.Title + "»", string.Join('\n', lines));
+        }
+        var sections = summary!.Sections.Select(section => string.Join('\n',
+            Lines(section.Positions).Prepend(section.Participant + " — " + Money(section.Amount))));
+        return ("Итоги счёта «" + summary.Title + "»", string.Join("\n\n", sections.Append("Итого — " + Money(summary.Amount))));
+    }
     public static string Save(Personal message) => JsonSerializer.Serialize(message);
     public static Personal Read(string snapshot) => JsonSerializer.Deserialize<Personal>(snapshot)!;
     public static string Save(Summary message) => JsonSerializer.Serialize(message);

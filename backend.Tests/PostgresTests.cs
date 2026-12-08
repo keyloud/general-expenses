@@ -335,7 +335,7 @@ public sealed partial class PostgresTests
         Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() => outsider.SelectAsync("pizza", "boris", Select(updated)))).Status);
     }
 
-    private sealed record TestUser(long Id, bool CanSelectForOthers = false) : ICurrentUser;
+    private sealed record TestUser(long Id, bool CanSelectForOthers = false, bool IsGuest = false) : ICurrentUser;
     private sealed class TestDatabase(string connection, string admin, string name) : IAsyncDisposable
     {
         public ExpensesDbContext Context() => new(new DbContextOptionsBuilder<ExpensesDbContext>().UseNpgsql(connection).Options);

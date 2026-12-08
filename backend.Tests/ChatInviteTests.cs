@@ -133,7 +133,7 @@ public sealed partial class PostgresTests
             Assert.False(call.GetProperty("allow_group_chats").GetBoolean());
             var button = call.GetProperty("result").GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0];
             Assert.Equal("success", button.GetProperty("style").GetString());
-            Assert.Equal("https://t.me/porovnu_expenses_bot?startapp=join_" + code, button.GetProperty("url").GetString());
+            Assert.Equal("https://app.example/#/join/" + code, button.GetProperty("url").GetString());
         }
     }
 
@@ -191,13 +191,19 @@ public sealed partial class PostgresTests
         var id = receipt.Id;
         var ownerId = Assert.Single(receipt.Participants).Id;
         LocalParticipantRequest Local(string name) => new() { Name = name, InstanceId = receipt.InstanceId, Revision = receipt.Revision };
-        receipt = await database.Run(store => store.AddLocalParticipantAsync(id, Local("  Аня  "), default), 101);
+        async Task<ReceiptDto> AddAsAdmin(string name)
+        {
+            await using var connection = database.Context();
+            return await new ReceiptStore(connection, new TestUser(101, true)).AddLocalParticipantAsync(id, Local(name), default);
+        }
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            database.Run(store => store.AddLocalParticipantAsync(id, Local("Аня"), default), 101))).Status);
+        receipt = await AddAsAdmin("  Аня  ");
         var anya = Assert.Single(receipt.Participants, person => person.IsLocal);
         Assert.Equal("Аня", anya.Name);
-        var duplicate = await Assert.ThrowsAsync<ReceiptException>(() =>
-            database.Run(store => store.AddLocalParticipantAsync(id, Local("аНЯ"), default), 101));
+        var duplicate = await Assert.ThrowsAsync<ReceiptException>(() => AddAsAdmin("аНЯ"));
         Assert.Equal("PARTICIPANT_NAME_ALREADY_EXISTS", duplicate.Code);
-        receipt = await database.Run(store => store.AddLocalParticipantAsync(id, Local("Ира"), default), 101);
+        receipt = await AddAsAdmin("Ира");
         var ira = receipt.Participants.Single(p => p.Name == "Ира").Id;
         receipt = await database.Run(store => store.AddAsync(new ItemRequest
         {
@@ -214,7 +220,11 @@ public sealed partial class PostgresTests
         Assert.True(receipt.Participants.Single(p => p.Id == anya.Id).Finished);
 
         var invite = await new InvitationStore(db, new TestUser(101)).IssueShared(id, default);
-        var guest = new InvitationStore(db, new TestUser(202));
+        var ordinaryGuest = new InvitationStore(db, new TestUser(202));
+        Assert.Empty((await ordinaryGuest.PreviewShared(invite.Token, default)).LocalParticipants);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            ordinaryGuest.AcceptShared(new(invite.Token, null, anya.Id), default))).Status);
+        var guest = new InvitationStore(db, new TestUser(202, true));
         Assert.Equal(new[] { anya.Id, ira }, (await guest.PreviewShared(invite.Token, default)).LocalParticipants.Select(p => p.Id));
         await guest.AcceptShared(new(invite.Token, null, anya.Id), default);
         receipt = await database.Run(store => store.ReadAsync(receiptId: id), 202);
@@ -247,6 +257,37 @@ public sealed partial class PostgresTests
     }
 
     [PostgresFact]
+    public async Task BrowserGuestReturnsToTheirSeatAndOwnerCanRemoveADuplicate()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        var owner = new TestUser(-1);
+        var store = new ReceiptStore(db, owner);
+        var receipt = await store.CreateOwnedAsync(new() { RequestId = Guid.NewGuid(), Title = "Встреча" });
+        var token = (await new InvitationStore(db, owner).IssueShared(receipt.Id, default)).Token;
+        var first = new TestUser(-2, IsGuest: true);
+        var invite = new InvitationStore(db, first);
+        Assert.Null((await invite.PreviewShared(token, default, anonymous: true)).JoinedReceiptId);
+        await invite.AcceptShared(new(token, "Аня", NotificationChannel: "none"), default);
+        await invite.AcceptShared(new(token, "Аня", NotificationChannel: "none"), default);
+        var firstStore = new ReceiptStore(db, first);
+        var firstSeat = (await firstStore.ReadAsync(receiptId: receipt.Id)).MyParticipantId;
+        Assert.NotNull(firstSeat);
+        Assert.Equal(receipt.Id, (await invite.PreviewShared(token, default)).JoinedReceiptId);
+        Assert.Equal(403, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            firstStore.CreateOwnedAsync(new() { RequestId = Guid.NewGuid(), Title = "Гостевой счёт" }))).Status);
+
+        var second = new TestUser(-3, IsGuest: true);
+        await new InvitationStore(db, second).AcceptShared(new(token, "Аня", NotificationChannel: "none"), default);
+        receipt = await store.ReadAsync(receiptId: receipt.Id);
+        var duplicate = Assert.Single(receipt.Participants, person => person.Name == "Аня (2)");
+        receipt = await store.RemoveParticipantAsync(receipt.Id, duplicate.Id, Version(receipt), default);
+        Assert.Contains(receipt.Participants, person => person.Id == firstSeat);
+        Assert.Equal(404, (await Assert.ThrowsAsync<ReceiptException>(() =>
+            new ReceiptStore(db, second).ReadAsync(receiptId: receipt.Id))).Status);
+    }
+
+    [PostgresFact]
     public async Task OneGuestCanClaimALocalSeatAndAnotherCanStillJoinUnderTheirOwnName()
     {
         await using var database = await TestDatabase.CreateAsync();
@@ -257,11 +298,11 @@ public sealed partial class PostgresTests
         var owner = new TestUser(-1);
         var store = new ReceiptStore(db, owner);
         var receipt = await store.CreateAsync(new() { RequestId = Guid.NewGuid(), Title = "Встреча", Participants = ["Старое именное место"] });
-        receipt = await store.AddLocalParticipantAsync(receipt.Id,
+        receipt = await new ReceiptStore(db, new TestUser(-1, true)).AddLocalParticipantAsync(receipt.Id,
             new() { InstanceId = receipt.InstanceId, Revision = receipt.Revision, Name = "Подготовленное место" }, default);
         var seat = Assert.Single(receipt.Participants, p => p.IsLocal);
         var token = (await new InvitationStore(db, owner).IssueShared(receipt.Id, default)).Token;
-        Assert.Equal(seat.Id, Assert.Single((await new InvitationStore(db, new TestUser(101)).PreviewShared(token, default)).LocalParticipants).Id);
+        Assert.Equal(seat.Id, Assert.Single((await new InvitationStore(db, new TestUser(101, true)).PreviewShared(token, default)).LocalParticipants).Id);
 
         var claims = await Task.WhenAll(TryClaim(101), TryClaim(202));
         Assert.Single(claims, result => result is null);
@@ -280,7 +321,7 @@ public sealed partial class PostgresTests
         async Task<string?> TryClaim(long user)
         {
             await using var connection = database.Context();
-            try { await new InvitationStore(connection, new TestUser(user)).AcceptShared(new(token, null, seat.Id), default); }
+            try { await new InvitationStore(connection, new TestUser(user, true)).AcceptShared(new(token, null, seat.Id), default); }
             catch (ReceiptException error) when (error.Status == 409) { return error.Code; }
             return null;
         }

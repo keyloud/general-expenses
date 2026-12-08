@@ -113,7 +113,7 @@ public sealed partial class PostgresTests
         var messages = await db.Messages.AsNoTracking().ToDictionaryAsync(m => m.ChatId);
         var summary = SettlementMessages.ReadSummary(messages[101].Text);
         Assert.Equal(40000, summary.Amount);
-        Assert.Equal("Ира", Assert.Single(summary.Sections).Participant);
+        Assert.Equal(new[] { "Аня", "Ира" }, summary.Sections.Select(section => section.Participant));
         var personal = SettlementMessages.Read(messages[202].Text);
         Assert.Equal(0, personal.Amount);
         Assert.Equal(0, personal.PositionCount);
@@ -121,7 +121,7 @@ public sealed partial class PostgresTests
     }
 
     [PostgresFact]
-    public async Task AdminConfirmingTheirOwnSeatReceivesAPersonalSettlement()
+    public async Task OwnerConfirmingTheirOwnSeatReceivesASummary()
     {
         await using var database = await TestDatabase.CreateAsync();
         await using var db = database.Context();
@@ -137,11 +137,57 @@ public sealed partial class PostgresTests
         Assert.True(receipt.IsCompleted);
         Assert.False(receipt.CanRequestAdminSettlement);
         var message = await db.Messages.AsNoTracking().SingleAsync();
-        Assert.Equal(SettlementMessages.PersonalFormat, message.ParseMode);
-        var personal = SettlementMessages.Read(message.Text);
-        Assert.True(personal.IsOwnShare);
-        Assert.Equal(15000, personal.Amount);
-        Assert.Null(personal.Payment);
+        Assert.Equal(SettlementMessages.SummaryFormat, message.ParseMode);
+        var summary = SettlementMessages.ReadSummary(message.Text);
+        Assert.Equal(15000, Assert.Single(summary.Sections).Amount);
+        Assert.Null(message.PaymentUrl);
+    }
+
+    [PostgresFact]
+    public async Task BrowserSettlementQueuesOnlyTheSelectedChannels()
+    {
+        await using var database = await TestDatabase.CreateAsync();
+        await using var db = database.Context();
+        db.Users.AddRange(new UserEntity { Id = -10, Name = "Создатель", Email = "owner@example.com" },
+            new UserEntity { Id = -11, Name = "Участник", Email = "guest@example.com" },
+            new UserEntity { Id = 202, Name = "Telegram" });
+        db.VkNotificationLinks.Add(new() { UserId = -12, RecipientId = 303, TokenHash = "connected", ExpiresAt = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+        var owner = new TestUser(-10);
+        var store = new ReceiptStore(db, owner);
+        var receipt = await store.CreateOwnedAsync(new()
+            { RequestId = Guid.NewGuid(), Title = "Встреча", PaymentPhone = "+79991234567" });
+        var id = receipt.Id;
+        var token = (await new InvitationStore(db, owner).IssueShared(id, default)).Token;
+        await new InvitationStore(db, new TestUser(-11)).AcceptShared(new(token, "Почта", NotificationChannel: "email"), default);
+        await new InvitationStore(db, new TestUser(202)).AcceptShared(new(token, "Телеграм", NotificationChannel: "telegram"), default);
+        await new InvitationStore(db, new TestUser(-12, IsGuest: true)).AcceptShared(new(token, "ВКонтакте", NotificationChannel: "vk"), default);
+        await new InvitationStore(db, new TestUser(-13, IsGuest: true)).AcceptShared(new(token, "Гость", NotificationChannel: "none"), default);
+        receipt = await store.ReadAsync(receiptId: id);
+        receipt = await store.AddAsync(Item(receipt, "Ужин", 50000), receiptId: id);
+        foreach (var userId in new long[] { -10, -11, 202, -12, -13 })
+        {
+            var actor = new ReceiptStore(db, new TestUser(userId));
+            var own = await actor.ReadAsync(receiptId: id);
+            await actor.SelectAsync(own.Items[0].Id, own.MyParticipantId!, Select(own), receiptId: id);
+        }
+        foreach (var userId in new long[] { -10, -11, 202, -12, -13 })
+        {
+            var actor = new ReceiptStore(db, new TestUser(userId));
+            var own = await actor.ReadAsync(receiptId: id);
+            receipt = await actor.FinishAsync(id, Version(own));
+        }
+        Assert.True(receipt.IsCompleted);
+        Assert.Equal("+79991234567", receipt.Payment?.Phone);
+        var queued = await db.Messages.AsNoTracking().ToDictionaryAsync(message => message.ChatId);
+        Assert.Equal(4, queued.Count);
+        Assert.Equal("owner@example.com", queued[-10].EmailAddress);
+        Assert.Equal(5, SettlementMessages.ReadSummary(queued[-10].Text).Sections.Length);
+        Assert.Equal("guest@example.com", queued[-11].EmailAddress);
+        Assert.Equal("Почта", SettlementMessages.Read(queued[-11].Text).Participant);
+        Assert.Null(queued[202].EmailAddress);
+        Assert.Equal(303L, queued[-12].VkRecipientId);
+        Assert.False(queued.ContainsKey(-13));
     }
 
     [PostgresFact]
@@ -215,22 +261,18 @@ public sealed partial class PostgresTests
         Assert.Equal(60000, final.Result.Totals[b]);
         var messages = await db.Messages.AsNoTracking().OrderBy(m => m.ChatId).ToArrayAsync();
         Assert.Equal(2, messages.Length);
-        var ownerText = WebUtility.HtmlDecode(SettlementMessages.Render(SettlementMessages.Read(messages[0].Text), rich: false));
+        var ownerSummary = SettlementMessages.ReadSummary(messages[0].Text);
+        var ownerText = WebUtility.HtmlDecode(SettlementMessages.Render(ownerSummary, rich: false));
         Assert.Contains("Пиво · 2 порц.", ownerText);
         Assert.Contains("Пицца · ½ доли", ownerText);
-        Assert.Contains("Ваша доля\n<b>900,01 ₽</b>", ownerText);
+        Assert.Equal(new long[] { 90001, 60000 }, ownerSummary.Sections.Select(section => section.Amount));
         Assert.Equal("https://pay.example/receipt", messages[1].PaymentUrl);
         Assert.Equal("https://t.me/owner", messages[1].OwnerLink);
 
         var network = new FakeSettlementTelegram(supportsRich: true);
         await DeliverSettlements(db, network);
         Assert.Equal(new long[] { 101, 202 }, network.Messages.Keys.Order());
-        foreach (var payload in network.Messages.Values)
-        {
-            Assert.False(payload.TryGetProperty("parse_mode", out _));
-            var rows = payload.GetProperty("reply_markup").GetProperty("inline_keyboard").EnumerateArray().ToArray();
-            Assert.Equal("https://t.me/owner", rows[^1][0].GetProperty("url").GetString());
-        }
+        Assert.All(network.Messages.Values, payload => Assert.False(payload.TryGetProperty("parse_mode", out _)));
         var guestMessage = network.Messages[202];
         var guestHtml = guestMessage.GetProperty("rich_message").GetProperty("html").GetString();
         Assert.Contains("<h2>Бар &lt;&amp;&gt;</h2>", guestHtml);
@@ -242,7 +284,8 @@ public sealed partial class PostgresTests
         Assert.Equal("success", guestButtons[0][0].GetProperty("style").GetString());
         Assert.Equal("+79991234567", guestButtons[1][0].GetProperty("copy_text").GetProperty("text").GetString());
         Assert.Equal("600,00", guestButtons[2][0].GetProperty("copy_text").GetProperty("text").GetString());
-        Assert.Equal(1, network.Messages[101].GetProperty("reply_markup").GetProperty("inline_keyboard").GetArrayLength());
+        Assert.Equal("https://t.me/owner", guestButtons[3][0].GetProperty("url").GetString());
+        Assert.False(network.Messages[101].TryGetProperty("reply_markup", out _));
         Assert.Empty(await db.Messages.ToArrayAsync());
         var admin = new ReceiptStore(db, new TestUser(101, true));
         var delivery = await admin.ReadAdminDeliveryAsync(id, default);

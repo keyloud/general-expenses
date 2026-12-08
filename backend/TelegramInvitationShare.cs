@@ -24,6 +24,7 @@ public sealed class TelegramInvitationShare(IHttpClientFactory clients, IConfigu
             + "────────────────\n\n<i>Вместе вкуснее. Поровну проще.</i>";
         if (Uri.TryCreate(config["Telegram:MiniAppUrl"], UriKind.Absolute, out var app) && app.Scheme == Uri.UriSchemeHttps)
         {
+            url = new Uri(app, "/#/join/" + code).AbsoluteUri;
             var logo = new Uri(app, "/brand/invite.jpg").AbsoluteUri;
             var photo = new
             {

@@ -34,7 +34,7 @@ builder.Services.AddSignalR();
 builder.Services.AddSingleton<ReceiptUpdates>();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<ICurrentUser, CurrentUser>();
-builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
+var authentication = builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {
     options.Cookie.Name = "porovnu.session";
     options.Cookie.HttpOnly = true;
@@ -50,6 +50,9 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
     options.Events.OnRedirectToLogin = context => { context.Response.StatusCode = 401; return Task.CompletedTask; };
     options.Events.OnRedirectToAccessDenied = context => { context.Response.StatusCode = 403; return Task.CompletedTask; };
 });
+if (TelegramWebLogin.Enabled(builder.Configuration))
+    authentication.AddOAuth<Microsoft.AspNetCore.Authentication.OAuth.OAuthOptions, TelegramWebLogin>(
+        TelegramWebLogin.SchemeName, options => TelegramWebLogin.Configure(options, builder.Configuration));
 builder.Services.AddAuthorization(options => options.FallbackPolicy =
     new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
 var protection = builder.Services.AddDataProtection().SetApplicationName("Porovnu");
@@ -62,13 +65,21 @@ builder.Services.AddDbContext<ExpensesDbContext>(options => options.UseNpgsql(co
 builder.Services.AddHealthChecks().AddCheck<DatabaseHealthCheck>("postgres", timeout: TimeSpan.FromSeconds(5));
 builder.Services.AddScoped<ReceiptStore>();
 builder.Services.AddScoped<InvitationStore>();
+builder.Services.AddScoped<EmailLogin>();
+builder.Services.AddSingleton<PostboxMail>();
+builder.Services.AddSingleton<VkNotifications>();
+builder.Services.AddHttpClient("VkNotifications", c => c.Timeout = TimeSpan.FromSeconds(15)).RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient<IReceiptRecognizer, HaikuReceiptRecognizer>(c => c.Timeout = TimeSpan.FromSeconds(90))
     .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("email-sign-in", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 12, Window = TimeSpan.FromMinutes(5) }));
     options.AddPolicy("receipt-photos", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anonymous",
+        context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? context.Connection.RemoteIpAddress?.ToString() ?? "anonymous",
         _ => new FixedWindowRateLimiterOptions { PermitLimit = 12, Window = TimeSpan.FromMinutes(1) }));
     options.AddPolicy("receipt-invitations", context => RateLimitPartition.GetFixedWindowLimiter(
         context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "anonymous",
@@ -89,8 +100,10 @@ if (runTelegramWorkers)
         string.IsNullOrWhiteSpace(builder.Configuration["Telegram:BotToken"]))
         throw new InvalidOperationException("Для запуска Telegram задайте BotToken и HTTPS-адрес MiniAppUrl.");
     builder.Services.AddHostedService<TelegramChatBot>();
-    builder.Services.AddHostedService<SettlementSender>();
 }
+if (runTelegramWorkers || !string.IsNullOrWhiteSpace(builder.Configuration["Postbox:User"]) ||
+    !string.IsNullOrWhiteSpace(builder.Configuration["Vk:SendToken"]))
+    builder.Services.AddHostedService<SettlementSender>();
 builder.Services.AddProblemDetails();
 var app = builder.Build();
 // Миграции выполняются явной командой, а не при каждом HTTP-запуске.
@@ -147,7 +160,8 @@ app.Use(async (context, next) =>
     if (context.Request.Path.StartsWithSegments("/api"))
     {
         context.Response.Headers.CacheControl = "no-store";
-        if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) &&
+        if (context.Request.Path != "/api/notifications/vk/callback" &&
+            !HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) &&
             context.Request.Headers["X-Requested-With"] != "Porovnu")
         {
             context.Response.StatusCode = 403;
